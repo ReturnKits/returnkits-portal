@@ -6998,3 +6998,218 @@ describe("Multi-parcel tracking — order_tracking_numbers + add/remove RPCs + S
     });
   });
 });
+
+describe("create_bundle_order() — several kits as one bundle, all or nothing (20261116)", () => {
+  let companyA: { id: string };
+  let companyB: { id: string };
+  const a1Email = uniqueEmail("bnd-a1");
+  const a2Email = uniqueEmail("bnd-a2");
+  const bEmail = uniqueEmail("bnd-b1");
+  let employeeA: { id: string };
+  let employeeB: { id: string };
+  let addressA: { id: string };
+  let bundle: { bundle_id: string; bundle_reference: string; order_ids: string[] };
+
+  beforeAll(async () => {
+    companyA = await createCompany("Bundle Test Co A");
+    companyB = await createCompany("Bundle Test Co B");
+    const a1 = await createAuthUser(a1Email);
+    const a2 = await createAuthUser(a2Email);
+    const b1 = await createAuthUser(bEmail);
+    await createProfile(a1.id, companyA.id, a1Email, "company_admin");
+    await createProfile(a2.id, companyA.id, a2Email, "company_member");
+    await createProfile(b1.id, companyB.id, bEmail, "company_admin");
+
+    const { data: emp, error: empErr } = await adminClient
+      .from("employees")
+      .insert({ company_id: companyA.id, full_name: "Bundle Leaver", email: "leaver@example.com", address_line1: "1 Test Street", city: "London", postcode: "E1 6AN" })
+      .select()
+      .single();
+    if (empErr) throw empErr;
+    employeeA = emp as { id: string };
+
+    const { data: empB, error: empBErr } = await adminClient
+      .from("employees")
+      .insert({ company_id: companyB.id, full_name: "Other Co Person", address_line1: "9 Test Street", city: "Leeds", postcode: "LS1 1AA" })
+      .select()
+      .single();
+    if (empBErr) throw empBErr;
+    employeeB = empB as { id: string };
+
+    const { data: addr, error: addrErr } = await adminClient
+      .from("addresses")
+      .insert({ company_id: companyA.id, label: "HQ", address_line1: "2 Test Street", city: "London", postcode: "E1 6AN" })
+      .select()
+      .single();
+    if (addrErr) throw addrErr;
+    addressA = addr as { id: string };
+
+    const client = await clientAsUser(a1Email);
+    const { data, error } = await client.rpc("create_bundle_order", {
+      p_items: [
+        { kit_type_id: "laptop", service_type: "return", employee_id: employeeA.id, return_address_id: addressA.id, cover_tier_id: "up_to_500" },
+        { kit_type_id: "monitor", service_type: "return", employee_id: employeeA.id, return_address_id: addressA.id },
+        {
+          kit_type_id: "phone",
+          service_type: "ship_to_new_employee",
+          employee_name: "New Starter",
+          employee_address_line1: "3 Test Street",
+          employee_city: "Bristol",
+          employee_postcode: "BS1 1AA",
+        },
+      ],
+    });
+    if (error) throw error;
+    bundle = data as typeof bundle;
+  });
+
+  afterAll(async () => {
+    await adminClient.from("orders").delete().in("company_id", [companyA.id, companyB.id]);
+    await adminClient.from("invoices").delete().in("company_id", [companyA.id, companyB.id]);
+    await adminClient.from("bundles").delete().in("company_id", [companyA.id, companyB.id]);
+    for (const email of [a1Email, a2Email, bEmail]) {
+      await deleteAuthUserByEmail(email);
+    }
+    await adminClient.from("companies").delete().in("id", [companyA.id, companyB.id]);
+  });
+
+  it("creates one BND bundle with every kit attached, pending payment, in item order", async () => {
+    expect(bundle.bundle_reference).toMatch(/^BND-\d{6}-\d{3,}$/);
+    expect(bundle.order_ids).toHaveLength(3);
+
+    const { data, error } = await adminClient
+      .from("orders")
+      .select("id, bundle_id, company_id, kit_type_id, payment_status, cover_tier_id, cover_price_ex_vat_pence, paid_with_credit")
+      .eq("bundle_id", bundle.bundle_id);
+    expect(error).toBeNull();
+    expect(data).toHaveLength(3);
+    for (const row of data!) {
+      expect(row.company_id).toBe(companyA.id);
+      expect(row.payment_status).toBe("pending");
+      expect(row.paid_with_credit).toBe(false);
+    }
+    const byId = new Map(data!.map((r) => [r.id, r]));
+    expect(bundle.order_ids.map((id) => byId.get(id)?.kit_type_id)).toEqual(["laptop", "monitor", "phone"]);
+    const laptop = byId.get(bundle.order_ids[0])!;
+    expect(laptop.cover_tier_id).toBe("up_to_500");
+    expect(laptop.cover_price_ex_vat_pence).toBeGreaterThan(0);
+    expect(byId.get(bundle.order_ids[1])!.cover_tier_id).toBeNull();
+  });
+
+  it("✓ collaboration: user 2 in company A CAN see the bundle and all its orders user 1 placed", async () => {
+    const client = await clientAsUser(a2Email);
+    const { data: b } = await client.from("bundles").select("id, reference").eq("id", bundle.bundle_id);
+    expect(b?.[0]?.reference).toBe(bundle.bundle_reference);
+    const { data: o } = await client.from("orders").select("id").eq("bundle_id", bundle.bundle_id);
+    expect(o).toHaveLength(3);
+  });
+
+  it("✗ isolation: a user in company B cannot see company A's bundle or its orders", async () => {
+    const client = await clientAsUser(bEmail);
+    const { data: b } = await client.from("bundles").select("id").eq("id", bundle.bundle_id);
+    expect(b).toEqual([]);
+    const { data: o } = await client.from("orders").select("id").eq("bundle_id", bundle.bundle_id);
+    expect(o).toEqual([]);
+  });
+
+  it("✗ all or nothing: one invalid kit rolls back the bundle and every earlier order", async () => {
+    const { count: bundlesBefore } = await adminClient
+      .from("bundles").select("id", { count: "exact", head: true }).eq("company_id", companyA.id);
+    const { count: ordersBefore } = await adminClient
+      .from("orders").select("id", { count: "exact", head: true }).eq("company_id", companyA.id);
+
+    const client = await clientAsUser(a1Email);
+    const { error } = await client.rpc("create_bundle_order", {
+      p_items: [
+        { kit_type_id: "laptop", service_type: "return", employee_id: employeeA.id, return_address_id: addressA.id },
+        // Return order with no return address — create_order rejects it.
+        { kit_type_id: "monitor", service_type: "return", employee_id: employeeA.id },
+      ],
+    });
+    expect(error).not.toBeNull();
+    expect(error!.message).toMatch(/^Kit 2:/);
+
+    const { count: bundlesAfter } = await adminClient
+      .from("bundles").select("id", { count: "exact", head: true }).eq("company_id", companyA.id);
+    const { count: ordersAfter } = await adminClient
+      .from("orders").select("id", { count: "exact", head: true }).eq("company_id", companyA.id);
+    expect(bundlesAfter).toBe(bundlesBefore);
+    expect(ordersAfter).toBe(ordersBefore);
+  });
+
+  it("✗ isolation: company B cannot put company A's employee in a bundle", async () => {
+    const client = await clientAsUser(bEmail);
+    const { error } = await client.rpc("create_bundle_order", {
+      p_items: [
+        { kit_type_id: "laptop", service_type: "ship_to_new_employee", employee_id: employeeB.id },
+        { kit_type_id: "laptop", service_type: "ship_to_new_employee", employee_id: employeeA.id },
+      ],
+    });
+    expect(error).not.toBeNull();
+    const { count } = await adminClient
+      .from("bundles").select("id", { count: "exact", head: true }).eq("company_id", companyB.id);
+    expect(count).toBe(0);
+  });
+
+  it("✗ bundles are card-only: pay_with_credit is rejected", async () => {
+    const client = await clientAsUser(a1Email);
+    const { error } = await client.rpc("create_bundle_order", {
+      p_items: [
+        { kit_type_id: "laptop", service_type: "ship_to_new_employee", employee_id: employeeA.id, pay_with_credit: true },
+        { kit_type_id: "phone", service_type: "ship_to_new_employee", employee_id: employeeA.id },
+      ],
+    });
+    expect(error).not.toBeNull();
+    expect(error!.message).toMatch(/paid by card/);
+  });
+
+  it("✗ a bundle needs 2-50 kits", async () => {
+    const client = await clientAsUser(a1Email);
+    const one = await client.rpc("create_bundle_order", {
+      p_items: [{ kit_type_id: "laptop", service_type: "ship_to_new_employee", employee_id: employeeA.id }],
+    });
+    expect(one.error).not.toBeNull();
+    const notArray = await client.rpc("create_bundle_order", { p_items: { kit_type_id: "laptop" } });
+    expect(notArray.error).not.toBeNull();
+  });
+
+  it("✗ anon cannot call create_bundle_order()", async () => {
+    const { error } = await anonClient.rpc("create_bundle_order", {
+      p_items: [
+        { kit_type_id: "laptop", service_type: "ship_to_new_employee", employee_id: employeeA.id },
+        { kit_type_id: "phone", service_type: "ship_to_new_employee", employee_id: employeeA.id },
+      ],
+    });
+    expect(error).not.toBeNull();
+  });
+
+  it("paying the bundle in one record_stripe_payment() marks every order paid under one invoice", async () => {
+    const { data: invoiceId, error } = await adminClient.rpc("record_stripe_payment", {
+      p_event_id: `evt_bundle_${crypto.randomUUID()}`,
+      p_event_type: "checkout.session.completed",
+      p_checkout_session_id: `cs_test_${crypto.randomUUID()}`,
+      p_payment_intent_id: `pi_test_${crypto.randomUUID()}`,
+      p_company_id: companyA.id,
+      p_order_ids: bundle.order_ids,
+      p_subtotal_ex_vat_pence: 1,
+      p_vat_pence: 0,
+      p_total_inc_vat_pence: 1,
+    });
+    expect(error).toBeNull();
+    const { data } = await adminClient.from("orders").select("payment_status, invoice_id").in("id", bundle.order_ids);
+    expect(data).toHaveLength(3);
+    for (const row of data!) {
+      expect(row.payment_status).toBe("paid");
+      expect(row.invoice_id).toBe(invoiceId);
+    }
+  });
+
+  it("the confirmation-email trigger functions are not callable by anon/authenticated", async () => {
+    const { data, error } = await adminClient
+      .from("internal_function_grant_leaks")
+      .select("*")
+      .in("routine_name", ["on_order_inserted_paid_send_confirmation", "on_order_paid_send_confirmation"]);
+    expect(error).toBeNull();
+    expect(data).toEqual([]);
+  });
+});
