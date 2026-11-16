@@ -5534,7 +5534,7 @@ describe("Volume discounts — tiered Laptop credit pricing and bundled Enhanced
   });
 
   describe("create_order() redemption: bundled cover auto-attach", () => {
-    it("✓ baseline regression: with Volume discounts OFF, redeeming a Laptop credit attaches no cover", async () => {
+    it("✓ with Volume discounts OFF, redeeming a Laptop credit still gets the free £500 cover (changed 20261116)", async () => {
       await adminClient.from("companies").update({ volume_discounts_enabled: false }).eq("id", companyB.id);
       await adminClient.from("credit_ledger").insert({
         company_id: companyB.id,
@@ -5566,8 +5566,9 @@ describe("Volume discounts — tiered Laptop credit pricing and bundled Enhanced
         .select("cover_tier_id, cover_price_ex_vat_pence, payment_status")
         .eq("id", orderId as string)
         .single();
-      expect(order?.cover_tier_id).toBeNull();
-      expect(order?.cover_price_ex_vat_pence).toBeNull();
+      // Changed 20261116: every Laptop order includes the £500 cover free, volume discounts or not.
+      expect(order?.cover_tier_id).toBe("up_to_500");
+      expect(order?.cover_price_ex_vat_pence).toBe(0);
       expect(order?.payment_status).toBe("paid");
     });
 
@@ -5620,7 +5621,8 @@ describe("Volume discounts — tiered Laptop credit pricing and bundled Enhanced
         p_kit_type_id: "laptop",
         p_service_type: "ship_to_new_employee",
         p_employee_id: employeeA.id,
-        p_cover_tier_id: "up_to_500",
+        // A paid tier: up_to_500 is the included tier since 20261116 and is allowed.
+        p_cover_tier_id: "up_to_1000",
         p_pay_with_credit: true,
       });
       expect(error).not.toBeNull();
@@ -7092,7 +7094,8 @@ describe("create_bundle_order() — several kits as one bundle, all or nothing (
     expect(bundle.order_ids.map((id) => byId.get(id)?.kit_type_id)).toEqual(["laptop", "monitor", "phone"]);
     const laptop = byId.get(bundle.order_ids[0])!;
     expect(laptop.cover_tier_id).toBe("up_to_500");
-    expect(laptop.cover_price_ex_vat_pence).toBeGreaterThan(0);
+    // up_to_500 is the Laptop's included tier, free since 20261116.
+    expect(laptop.cover_price_ex_vat_pence).toBe(0);
     expect(byId.get(bundle.order_ids[1])!.cover_tier_id).toBeNull();
   });
 
@@ -7211,5 +7214,139 @@ describe("create_bundle_order() — several kits as one bundle, all or nothing (
       .in("routine_name", ["on_order_inserted_paid_send_confirmation", "on_order_paid_send_confirmation"]);
     expect(error).toBeNull();
     expect(data).toEqual([]);
+  });
+});
+
+describe("Included Enhanced Cover — every new Laptop order gets £500 cover free (20261116)", () => {
+  let company: { id: string };
+  const email = uniqueEmail("inc-cover");
+  let staffId: string;
+  const staffEmail = uniqueEmail("inc-cover-staff");
+  let employee: { id: string };
+
+  async function orderRow(id: string) {
+    const { data, error } = await adminClient
+      .from("orders")
+      .select("kit_type_id, price_ex_vat_pence, cover_tier_id, cover_price_ex_vat_pence, payment_status, paid_with_credit, cover_paid_separately")
+      .eq("id", id)
+      .single();
+    if (error) throw error;
+    return data!;
+  }
+
+  beforeAll(async () => {
+    company = await createCompany("Included Cover Co");
+    const user = await createAuthUser(email);
+    await createProfile(user.id, company.id, email, "company_admin");
+    const staff = await createAuthUser(staffEmail);
+    await createProfile(staff.id, null, staffEmail, "internal_admin");
+    staffId = staff.id;
+
+    const { data: emp, error } = await adminClient
+      .from("employees")
+      .insert({ company_id: company.id, full_name: "Cover Person", address_line1: "1 Test Street", city: "London", postcode: "E1 6AN" })
+      .select()
+      .single();
+    if (error) throw error;
+    employee = emp as { id: string };
+  });
+
+  afterAll(async () => {
+    await adminClient.from("orders").delete().eq("company_id", company.id);
+    await adminClient.from("credit_ledger").delete().eq("company_id", company.id);
+    await deleteAuthUserByEmail(email);
+    await deleteAuthUserByEmail(staffEmail);
+    await adminClient.from("companies").delete().eq("id", company.id);
+  });
+
+  it("kit_types says which tier is included: Laptop -> up_to_500, Phone/Monitor -> none", async () => {
+    const client = await clientAsUser(email);
+    const { data, error } = await client.from("kit_types").select("id, included_cover_tier_id").in("id", ["laptop", "phone", "monitor"]);
+    expect(error).toBeNull();
+    const byId = Object.fromEntries(data!.map((k) => [k.id, k.included_cover_tier_id]));
+    expect(byId).toEqual({ laptop: "up_to_500", phone: null, monitor: null });
+  });
+
+  it("✗ a signed-in customer cannot change which tier is included", async () => {
+    const client = await clientAsUser(email);
+    await client.from("kit_types").update({ included_cover_tier_id: "up_to_2000" }).eq("id", "laptop");
+    const { data } = await adminClient.from("kit_types").select("included_cover_tier_id").eq("id", "laptop").single();
+    expect(data?.included_cover_tier_id).toBe("up_to_500");
+  });
+
+  it("✓ a card-paid Laptop order with no cover chosen gets up_to_500 at £0 and the kit price is unchanged", async () => {
+    const client = await clientAsUser(email);
+    const { data: id, error } = await client.rpc("create_order", {
+      p_kit_type_id: "laptop", p_service_type: "ship_to_new_employee", p_employee_id: employee.id,
+    });
+    expect(error).toBeNull();
+    const o = await orderRow(id as string);
+    expect(o).toMatchObject({ cover_tier_id: "up_to_500", cover_price_ex_vat_pence: 0, payment_status: "pending", price_ex_vat_pence: 6500 });
+  });
+
+  it("✓ explicitly choosing up_to_500 on a Laptop is also free", async () => {
+    const client = await clientAsUser(email);
+    const { data: id, error } = await client.rpc("create_order", {
+      p_kit_type_id: "laptop", p_service_type: "ship_to_new_employee", p_employee_id: employee.id, p_cover_tier_id: "up_to_500",
+    });
+    expect(error).toBeNull();
+    expect(await orderRow(id as string)).toMatchObject({ cover_tier_id: "up_to_500", cover_price_ex_vat_pence: 0 });
+  });
+
+  it("✓ choosing a higher tier on a Laptop is charged at its full price and replaces the included cover", async () => {
+    const client = await clientAsUser(email);
+    const { data: id, error } = await client.rpc("create_order", {
+      p_kit_type_id: "laptop", p_service_type: "ship_to_new_employee", p_employee_id: employee.id, p_cover_tier_id: "up_to_1000",
+    });
+    expect(error).toBeNull();
+    expect(await orderRow(id as string)).toMatchObject({ cover_tier_id: "up_to_1000", cover_price_ex_vat_pence: 1000 });
+  });
+
+  it("✓ Phone and Monitor orders get no cover unless chosen, and up_to_500 is still charged there", async () => {
+    const client = await clientAsUser(email);
+    const phone = await client.rpc("create_order", { p_kit_type_id: "phone", p_service_type: "ship_to_new_employee", p_employee_id: employee.id });
+    expect(phone.error).toBeNull();
+    expect(await orderRow(phone.data as string)).toMatchObject({ cover_tier_id: null, cover_price_ex_vat_pence: null });
+
+    const monitor = await client.rpc("create_order", {
+      p_kit_type_id: "monitor", p_service_type: "ship_to_new_employee", p_employee_id: employee.id, p_cover_tier_id: "up_to_500",
+    });
+    expect(monitor.error).toBeNull();
+    expect(await orderRow(monitor.data as string)).toMatchObject({ cover_tier_id: "up_to_500", cover_price_ex_vat_pence: 500 });
+  });
+
+  it("✓ a credit-paid Laptop order includes the cover (volume discounts off), with or without naming the tier", async () => {
+    await adminClient.from("credit_ledger").insert({
+      company_id: company.id, kit_type_id: "laptop", transaction_type: "purchase", direction: "credit",
+      quantity: 2, balance_after: 2, reason: "seed for included-cover credit test",
+    });
+    const client = await clientAsUser(email);
+    const a = await client.rpc("create_order", {
+      p_kit_type_id: "laptop", p_service_type: "ship_to_new_employee", p_employee_id: employee.id, p_pay_with_credit: true,
+    });
+    expect(a.error).toBeNull();
+    expect(await orderRow(a.data as string)).toMatchObject({
+      cover_tier_id: "up_to_500", cover_price_ex_vat_pence: 0, payment_status: "paid", paid_with_credit: true, cover_paid_separately: false,
+    });
+
+    const b = await client.rpc("create_order", {
+      p_kit_type_id: "laptop", p_service_type: "ship_to_new_employee", p_employee_id: employee.id, p_pay_with_credit: true, p_cover_tier_id: "up_to_500",
+    });
+    expect(b.error).toBeNull();
+    expect(await orderRow(b.data as string)).toMatchObject({ cover_tier_id: "up_to_500", cover_price_ex_vat_pence: 0, paid_with_credit: true });
+  });
+
+  it("✓ staff-created Laptop orders (create_internal_order) follow the same rule; Phone does not", async () => {
+    const laptop = await adminClient.rpc("create_internal_order", {
+      p_company_id: company.id, p_actor_id: staffId, p_kit_type_id: "laptop", p_service_type: "ship_to_new_employee", p_employee_id: employee.id,
+    });
+    expect(laptop.error).toBeNull();
+    expect(await orderRow(laptop.data as string)).toMatchObject({ cover_tier_id: "up_to_500", cover_price_ex_vat_pence: 0 });
+
+    const phone = await adminClient.rpc("create_internal_order", {
+      p_company_id: company.id, p_actor_id: staffId, p_kit_type_id: "phone", p_service_type: "ship_to_new_employee", p_employee_id: employee.id,
+    });
+    expect(phone.error).toBeNull();
+    expect(await orderRow(phone.data as string)).toMatchObject({ cover_tier_id: null });
   });
 });

@@ -294,7 +294,8 @@ describe("Sign-up promo: redemption", () => {
       .select("payment_status, paid_with_credit, credit_transaction_id, cover_tier_id")
       .eq("id", orderId as string)
       .single();
-    expect(order).toMatchObject({ payment_status: "paid", paid_with_credit: true, cover_tier_id: null });
+    // Since 20261116 every Laptop order includes Enhanced Cover up to £500 at no charge.
+    expect(order).toMatchObject({ payment_status: "paid", paid_with_credit: true, cover_tier_id: "up_to_500" });
 
     const { data: debit } = await adminClient
       .from("credit_ledger")
@@ -396,14 +397,15 @@ describe("Sign-up promo: redemption", () => {
     expect(data?.balance_after).toBe(3);
   });
 
-  it("✓ volume-discount companies don't get bundled free cover on the promo order", async () => {
+  it("✓ the promo order includes the free £500 cover every Laptop order gets (changed 20261116)", async () => {
     const s = await signUp(workDomain());
     await adminClient.from("companies").update({ volume_discounts_enabled: true }).eq("id", s.companyId);
     const emp = await addEmployee(s.companyId);
     const { data: orderId, error } = await laptopReturn(s, emp.id);
     expect(error).toBeNull();
-    const { data: order } = await adminClient.from("orders").select("cover_tier_id").eq("id", orderId as string).single();
-    expect(order?.cover_tier_id).toBeNull();
+    const { data: order } = await adminClient.from("orders").select("cover_tier_id, cover_price_ex_vat_pence").eq("id", orderId as string).single();
+    expect(order?.cover_tier_id).toBe("up_to_500");
+    expect(order?.cover_price_ex_vat_pence).toBe(0);
   });
 
   it("✓ Enhanced Cover stays chargeable: the paid-cover webhook path redeems the promo credit and invoices the cover", async () => {

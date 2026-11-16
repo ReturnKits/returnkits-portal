@@ -205,7 +205,9 @@ async function handleRequest(req: Request): Promise<Response> {
       quantity: 1,
     });
 
-    if (order.cover_tier_id && order.cover_price_ex_vat_pence != null) {
+    // Included cover (20261116: free £500 cover on every Laptop order) is
+    // snapshotted at 0 pence. Nothing to charge, so no Stripe line for it.
+    if (order.cover_tier_id && order.cover_price_ex_vat_pence != null && order.cover_price_ex_vat_pence > 0) {
       const coverVatRate = Number(order.cover_tiers?.vat_rate ?? 0.2);
       const coverVatPence = Math.round(order.cover_price_ex_vat_pence * coverVatRate);
       subtotalExVatPence += order.cover_price_ex_vat_pence;
