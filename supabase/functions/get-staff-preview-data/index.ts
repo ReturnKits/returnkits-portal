@@ -264,9 +264,13 @@ async function handleRequest(req: Request): Promise<Response> {
     ? await Promise.all([
         supabase
           .from("communication_log")
-          .select("id, order_id, type, status, created_at")
+          .select("id, order_id, type, status, audience, created_at")
           .in("order_id", orderIds)
-          .eq("audience", "customer")
+          // Customer emails, plus the employee's return reminders (added 20261110):
+          // when the employee is being reminded the customer gets no email, so the
+          // Updates card is the only place they can see those reminders went out.
+          // Never internal rows, and no other employee email types.
+          .or("audience.eq.customer,and(audience.eq.employee,type.eq.checkin_sent)")
           .order("created_at", { ascending: true }),
         supabase
           .from("order_tracking_numbers")

@@ -259,8 +259,38 @@ function addWorkingDaysFallback(start: Date, n: number): Date {
 function courierGuidanceUrl(courier: string | null): string | null {
   const c = (courier ?? "").toLowerCase();
   if (c.includes("royal mail")) return "https://www.postoffice.co.uk/branch-finder";
-  if (c.includes("dpd")) return "https://www.dpd.co.uk/service/pickup";
+  if (c.includes("dpd")) return DPD_PICKUP_URL;
   return null;
+}
+
+// DPD (Monitor kits) returns are dropped at a DPD Pickup point, never Royal
+// Mail (user correction 20261130). Anything that isn't DPD keeps the Royal
+// Mail wording, which is the standard return model.
+const DPD_PICKUP_URL = "https://pickup.dpd.co.uk/";
+function isDpdCourier(courier: string | null | undefined): boolean {
+  return (courier ?? "").toLowerCase().includes("dpd");
+}
+function dropOffPlaceName(courier: string | null | undefined): string {
+  return isDpdCourier(courier) ? "DPD Pickup point" : "Royal Mail drop-off point";
+}
+
+// "Laptop Kit" -> "Laptop kit", for a kit name that opens a subject line.
+function sentenceCase(s: string): string {
+  const l = s.toLowerCase();
+  return l.charAt(0).toUpperCase() + l.slice(1);
+}
+
+// First name for greetings and second mentions (added 20261116). The portal
+// stores one full-name field, so this takes the first word, and falls back
+// to the full name where that would be wrong: a leading title ("Dr Sam
+// Taylor"), a comma ("Taylor, Sam") or a bare initial ("J Smith").
+function firstName(fullName: string): string {
+  const full = fullName.trim();
+  if (full.includes(",")) return full;
+  const first = full.split(/\s+/)[0] ?? "";
+  if (first.replace(/\./g, "").length < 2) return full;
+  if (/^(mr|mrs|ms|miss|mx|dr|prof|professor|sir|dame)\.?$/i.test(first)) return full;
+  return first;
 }
 
 function pence(n: number): string {
@@ -329,6 +359,9 @@ function resolveEmployee(o: EmployeeSource): { name: string | null; email: strin
 // replaced -- the user supplied the actual logo file to match.
 const LOGO_URL = "https://pzewknoohcqdqrrhwqrs.supabase.co/storage/v1/object/public/brand-assets/returnkits-wordmark.png";
 const LOGO_IMG = `<img src="${LOGO_URL}" width="180" height="37" alt="ReturnKits" style="display:block;border:0;outline:none;text-decoration:none;height:37px;width:180px;" />`;
+// Brand header redesign (20261116): white header band with the standard
+// logo and a blue accent line beneath it.
+const BRAND_BLUE = "#2563eb";
 
 // Table-based, not div-based -- Outlook desktop/OWA render HTML email with
 // Microsoft Word's engine, not a browser: it ignores max-width, border-radius,
@@ -353,7 +386,14 @@ const LOGO_IMG = `<img src="${LOGO_URL}" width="180" height="37" alt="ReturnKits
 // border from shorthand (`border: 1px solid ...`) to the same three-property
 // longhand already proven to work on the <hr> below -- Word's CSS parser
 // drops shorthand border on tables even when it paints bgcolor correctly.
-function layout(previewText: string, bodyHtml: string): string {
+// footerNote (added 20261126): the "why you're getting this" line. Defaults
+// to the orderer's wording; employee emails pass their own, since the
+// employee didn't place the order.
+function layout(
+  previewText: string,
+  bodyHtml: string,
+  footerNote = "You're receiving this because you placed an order with ReturnKits.",
+): string {
   return `<!DOCTYPE html>
 <html xmlns="http://www.w3.org/1999/xhtml" xmlns:v="urn:schemas-microsoft-com:vml" xmlns:o="urn:schemas-microsoft-com:office:office">
 <head>
@@ -370,6 +410,13 @@ function layout(previewText: string, bodyHtml: string): string {
 </noscript>
 <![endif]-->
 <title>${escapeHtml(previewText)}</title>
+<!--[if mso]>
+<style>
+body, table, td, p, a, h1, h2, span, center { font-family: Arial, Helvetica, sans-serif !important; }
+table { border-collapse: collapse; }
+td { mso-line-height-rule: exactly; }
+</style>
+<![endif]-->
 </head>
 <body bgcolor="#f4f4f5" style="background-color:#f4f4f5;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;margin:0;padding:0;">
   <div style="display:none;max-height:0;overflow:hidden;">${escapeHtml(previewText)}</div>
@@ -377,12 +424,17 @@ function layout(previewText: string, bodyHtml: string): string {
     <tr>
       <td align="center" bgcolor="#f4f4f5" style="background-color:#f4f4f5;padding:24px 16px;">
         <!--[if mso]>
-        <table role="presentation" width="520" cellpadding="0" cellspacing="0" border="0"><tr><td>
+        <table role="presentation" width="560" cellpadding="0" cellspacing="0" border="0"><tr><td>
         <![endif]-->
-        <table role="presentation" width="520" cellpadding="0" cellspacing="0" border="0" bgcolor="#ffffff" style="background-color:#ffffff;max-width:520px;width:100%;border-color:#e5e7eb;border-style:solid;border-width:1px;">
+        <table role="presentation" width="560" cellpadding="0" cellspacing="0" border="0" bgcolor="#ffffff" style="background-color:#ffffff;max-width:560px;width:100%;border-color:#e5e7eb;border-style:solid;border-width:1px;border-radius:12px;overflow:hidden;">
           <tr>
-            <td style="padding:32px;">
-              <div style="margin:0 0 28px;">${LOGO_IMG}</div>
+            <td bgcolor="#ffffff" style="background-color:#ffffff;padding:28px 36px 24px;">${LOGO_IMG}</td>
+          </tr>
+          <tr>
+            <td height="3" bgcolor="${BRAND_BLUE}" style="background-color:${BRAND_BLUE};height:3px;line-height:3px;font-size:1px;mso-line-height-rule:exactly;">&nbsp;</td>
+          </tr>
+          <tr>
+            <td style="padding:36px;">
               ${bodyHtml}
               <hr style="border-color:#e5e7eb;border-style:solid;border-width:1px 0 0;margin:28px 0 16px;" />
               <p style="font-size:12px;color:#9ca3af;margin:0 0 8px;">
@@ -390,7 +442,7 @@ function layout(previewText: string, bodyHtml: string): string {
                 &nbsp;·&nbsp;
                 <a href="mailto:support@returnkits.com" style="color:#9ca3af;text-decoration:none;">support@returnkits.com</a>
               </p>
-              <p style="font-size:11px;color:#c4c8ce;margin:0;">UK Nationwide IT Asset Recovery. You're receiving this because you placed an order with ReturnKits.</p>
+              <p style="font-size:11px;color:#c4c8ce;margin:0;">UK Nationwide IT Asset Recovery. ${escapeHtml(footerNote)}</p>
             </td>
           </tr>
         </table>
@@ -635,11 +687,83 @@ function buildInternalOrderConfirmationEmail(props: {
 // as a plain highlighted link instead of a button (see layout()'s comment).
 // bgcolor is an HTML attribute, not CSS, and Word honours it reliably.
 function trackButton(url: string): string {
-  return `<table role="presentation" cellpadding="0" cellspacing="0" border="0" style="margin:16px 0 4px;"><tr>
-    <td bgcolor="#2563eb" style="background-color:#2563eb;border-radius:8px;">
-      <a href="${escapeHtml(url)}" style="display:block;color:#ffffff;font-size:13px;font-weight:600;text-decoration:none;padding:10px 18px;">Track your delivery</a>
+  return primaryButton(url, "Track your delivery");
+}
+
+// ---- Brand-header building blocks (added 20261116) ----------------------
+// Same Outlook rules as above: colours via bgcolor attributes on table
+// cells, borders as longhand, rounded corners treated as a bonus that Word
+// simply drops.
+
+// Full-width button, the single main action in an email. Outlook ignores
+// padding on <a>, which would shrink the button to a thin strip with only
+// the text clickable, so Outlook gets a VML "bulletproof" button instead
+// (488px = the 560px card minus its 36px side padding). Every other client
+// gets the plain table version.
+function primaryButton(url: string, label: string): string {
+  const href = escapeHtml(url);
+  const text = escapeHtml(label);
+  return `<!--[if mso]>
+<table role="presentation" cellpadding="0" cellspacing="0" border="0" style="margin:24px 0 8px;"><tr><td>
+<v:roundrect xmlns:v="urn:schemas-microsoft-com:vml" xmlns:w="urn:schemas-microsoft-com:office:word" href="${href}" style="height:48px;v-text-anchor:middle;width:488px;" arcsize="17%" stroke="f" fillcolor="${BRAND_BLUE}">
+<w:anchorlock/>
+<center style="color:#ffffff;font-family:Arial,Helvetica,sans-serif;font-size:15px;font-weight:bold;">${text}</center>
+</v:roundrect>
+</td></tr></table>
+<![endif]-->
+<!--[if !mso]><!-->
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin:24px 0 8px;"><tr>
+    <td align="center" bgcolor="${BRAND_BLUE}" style="background-color:${BRAND_BLUE};border-radius:8px;">
+      <a href="${href}" style="display:block;color:#ffffff;font-size:15px;font-weight:600;text-decoration:none;padding:14px 18px;text-align:center;">${text}</a>
+    </td>
+  </tr></table>
+<!--<![endif]-->`;
+}
+
+// Small spaced capitals above the heading, e.g. "ON ITS WAY". Upper-cased
+// in the text itself rather than with text-transform, which some Outlook
+// versions drop.
+function eyebrow(text: string): string {
+  return `<p style="font-size:11px;line-height:16px;letter-spacing:1.5px;font-weight:700;color:${BRAND_BLUE};margin:0 0 8px;mso-line-height-rule:exactly;">${escapeHtml(text.toUpperCase())}</p>`;
+}
+
+// Tinted panel with a blue left rule, for the one fact that matters most.
+function highlightPanel(label: string, value: string): string {
+  return `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin:0 0 8px;"><tr>
+    <td bgcolor="#f3f6fd" style="background-color:#f3f6fd;border-left-color:${BRAND_BLUE};border-left-style:solid;border-left-width:3px;padding:14px 18px;">
+      <p style="font-size:12px;line-height:16px;color:#6b7280;margin:0 0 2px;">${escapeHtml(label)}</p>
+      <p style="font-size:17px;line-height:24px;color:#111827;font-weight:700;margin:0;">${escapeHtml(value)}</p>
     </td>
   </tr></table>`;
+}
+
+// Label/value rows (order reference, service, kit) under a thin rule.
+function detailsTable(rows: [string, string][]): string {
+  const body = rows
+    .map(
+      ([label, value]) => `<tr>
+        <td style="padding:10px 0;font-size:14px;color:#6b7280;border-bottom-color:#eef0f3;border-bottom-style:solid;border-bottom-width:1px;">${escapeHtml(label)}</td>
+        <td align="right" style="padding:10px 0;font-size:14px;color:#111827;font-weight:600;text-align:right;border-bottom-color:#eef0f3;border-bottom-style:solid;border-bottom-width:1px;">${escapeHtml(value)}</td>
+      </tr>`,
+    )
+    .join("");
+  return `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin:16px 0 0;">${body}</table>`;
+}
+
+// Same wording as the Print Pack's "Service" line.
+function serviceLabel(serviceType: string): string {
+  return serviceType === "return" ? "Return" : "Ship to new employee";
+}
+
+// Section heading used inside the redesigned emails.
+function sectionHeading(text: string): string {
+  return `<h2 style="font-size:15px;font-weight:700;color:#111827;margin:28px 0 12px;">${escapeHtml(text)}</h2>`;
+}
+
+// "Wednesday 18 November" -- the arrival date reads better with the day name
+// and without the year in a highlight panel.
+function formatArrivalDate(iso: string): string {
+  return new Date(`${iso}T12:00:00Z`).toLocaleDateString("en-GB", { weekday: "long", day: "numeric", month: "long", timeZone: "Europe/London" });
 }
 
 // Shared drop-off numbered steps + courier guidance link -- used by
@@ -667,19 +791,23 @@ function trackButton(url: string): string {
 // to touch pricing/invoicing.
 function dropOffSteps(courier: string): string {
   const guidanceUrl = courierGuidanceUrl(courier);
-  const isDpd = courier.toLowerCase().includes("dpd");
+  const isDpd = isDpdCourier(courier);
   return `
     ${numberedSteps([
       "Pack the device securely using the materials enclosed in the kit",
-      "Attach the prepaid return label that's already inside the box — no need to print anything",
-      guidanceUrl
-        ? `Drop it off with ${escapeHtml(courier)}${isDpd ? " (use the link below to arrange a collection)" : " (use the link below to find a drop-off point)"}`
-        : `Drop it off with ${escapeHtml(courier)}`,
+      // The prepaid label comes already applied to the mailing bag
+      // (confirmed by the user 20261116), so there's nothing to attach.
+      "Seal it in the mailing bag provided — the prepaid return label is already on it, so there's nothing to print or attach",
+      isDpd
+        ? "Drop it off at your nearest DPD Pickup point (use the link below to find one)"
+        : guidanceUrl
+          ? `Drop it off with ${escapeHtml(courier)} (use the link below to find a drop-off point)`
+          : `Drop it off with ${escapeHtml(courier)}`,
     ])}
-    ${guidanceUrl ? `<p style="margin:0 0 20px;"><a href="${escapeHtml(guidanceUrl)}" style="color:#2563eb;font-size:13px;text-decoration:none;font-weight:600;">${isDpd ? "Arrange a DPD collection" : "Find a drop-off point"} →</a></p>` : ""}
-    <p style="font-size:14px;line-height:22px;color:#374151;margin:0 0 20px;">
+    ${guidanceUrl ? `<p style="margin:0 0 20px;"><a href="${escapeHtml(guidanceUrl)}" style="color:#2563eb;font-size:13px;text-decoration:none;font-weight:600;">${isDpd ? "Find a DPD Pickup point" : "Find a drop-off point"} →</a></p>` : ""}
+    ${isDpd ? "" : `<p style="font-size:14px;line-height:22px;color:#374151;margin:0 0 20px;">
       Prefer someone to collect it instead? Scan the QR code on the instruction card inside the box to book a Royal Mail home collection for 30p — pick a day you know you'll be in.
-    </p>
+    </p>`}
   `;
 }
 
@@ -693,8 +821,6 @@ function buildDispatchedEmail(props: {
   employeeName: string | null;
   employeeAddress: string | null;
   notifyEmployee: boolean;
-  returnMethod: "drop_off" | "collection";
-  collectionDate: string | null;
 }): string {
   const isReturn = props.serviceType === "return";
 
@@ -708,11 +834,29 @@ function buildDispatchedEmail(props: {
   // estimates can shift" caveat style as the return_in_transit email, for
   // the same reason: this is a working-day estimate, not a carrier-sourced
   // promise.
-  const etaLine = props.estimatedDeliveryDate
-    ? `<p style="font-size:14px;line-height:22px;color:#374151;margin:0 0 20px;">Estimated delivery: around ${escapeHtml(formatDate(props.estimatedDeliveryDate))}. Courier estimates can shift by a day or so.</p>`
+  // Reworded 20261116 (wording review with the user): the date is our own
+  // working-day estimate, not the courier's, so it no longer says "courier
+  // estimates"; it is now part of the opening sentence, which also names who
+  // the kit is going to.
+  // Brand-header redesign (20261116): the date moved out of the sentence into
+  // a highlight panel.
+  const etaPanel = props.estimatedDeliveryDate
+    ? highlightPanel("Estimated arrival", formatArrivalDate(props.estimatedDeliveryDate))
     : "";
 
-  const employeeDisplay = escapeHtml(props.employeeName ?? "the recipient");
+  // First name only throughout the body (user request 20261116); the full
+  // name appears only in the new-starter "Shipping to" address block.
+  const employeeShort = escapeHtml(props.employeeName ? firstName(props.employeeName) : "the recipient");
+  // "A Laptop Kit" / "An Accessories Kit".
+  const kitArticle = /^[aeiou]/i.test(props.kitLabel.trim()) ? "an" : "a";
+  // Lower case in running text (user request 20261116): "a laptop kit".
+  // Return orders say "laptop return kit" so the heading names the service.
+  const kitBase = props.kitLabel.toLowerCase().trim();
+  const kitLower = escapeHtml(
+    isReturn ? (kitBase.endsWith(" kit") ? `${kitBase.slice(0, -4)} return kit` : `${kitBase} return kit`) : kitBase,
+  );
+  const toOrFor = isReturn ? "to" : "for";
+  const portalLine = primaryButton(`${PORTAL_URL}/orders`, "View order in portal");
 
   // Reframed 20260820 -- a code review the user asked for flagged a real
   // logic bug here: this email goes to the ORDERER, not the person who
@@ -727,52 +871,53 @@ function buildDispatchedEmail(props: {
   // they exist at all, and the orderer needs to relay them manually.
   let nextStepsBlock: string;
   if (!isReturn) {
-    nextStepsBlock = `<p style="font-size:13px;line-height:20px;color:#6b7280;margin:20px 0 0;">Nothing further to do on your end once it arrives with the new starter — we'll follow up to confirm.</p>`;
+    // "we'll follow up to confirm" removed 20261116: that follow-up email
+    // (checkin_received) was retired 20260827, so nothing is sent.
+    nextStepsBlock = `<p style="font-size:14px;line-height:22px;color:#6b7280;margin:20px 0 0;">Nothing further needed from you.</p>${portalLine}`;
   } else {
     // Genericized 20260821 alongside the reminder copy -- "pack and post"
     // assumed drop-off specifically, which is no longer the only option
     // now that a QR code in the box lets the employee self-book a 30p
     // Royal Mail home collection instead. See dropOffSteps()'s own comment
-    // for the full context.
+    // for the full context. The old staff-booked "courier collection"
+    // wording was removed 20261116: ReturnKits no longer arranges
+    // collections, so every return uses the drop-off wording.
     const methodLine =
-      props.returnMethod === "collection" && props.collectionDate
-        ? `A courier will collect the old device from ${employeeDisplay} around ${escapeHtml(formatDate(props.collectionDate))}. Courier estimates can shift by a day or so.`
-        : `${employeeDisplay} has everything needed to send the device back, including a prepaid return label and a QR code to book a home collection instead, if that's easier.`;
+      `${employeeShort.charAt(0).toUpperCase()}${employeeShort.slice(1)} packs the device into the mailing bag provided, which already has the prepaid return label on it, and drops it off. They can also book a home collection using the QR code in the box, if that's easier.`;
 
     if (props.notifyEmployee) {
       nextStepsBlock = `
-        <h2 style="font-size:14px;font-weight:700;color:#111827;margin:24px 0 12px;">What happens next</h2>
-        <p style="font-size:14px;line-height:22px;color:#374151;margin:0 0 4px;">${methodLine}</p>
-        <p style="font-size:13px;line-height:20px;color:#6b7280;margin:12px 0 0;">We've sent ${employeeDisplay} the full instructions directly — nothing further needed from you.</p>
+        ${sectionHeading("What happens next")}
+        <p style="font-size:15px;line-height:24px;color:#374151;margin:0 0 4px;">${methodLine}</p>
+        <p style="font-size:14px;line-height:22px;color:#6b7280;margin:12px 0 0;">We've emailed ${employeeShort} the instructions, so there is nothing further needed from you.</p>
+        ${portalLine}
       `;
     } else {
       nextStepsBlock = `
-        <h2 style="font-size:14px;font-weight:700;color:#111827;margin:24px 0 12px;">What happens next</h2>
-        <p style="font-size:14px;line-height:22px;color:#374151;margin:0 0 12px;">${methodLine}</p>
-        <p style="font-size:13px;line-height:20px;color:#6b7280;margin:0 0 12px;">Employee notifications aren't turned on for this order, so here's what to pass on to ${employeeDisplay}:</p>
-        ${
-          props.returnMethod === "collection"
-            ? numberedSteps([
-                "Pack the device securely using the materials enclosed in the kit",
-                "Attach the prepaid return label that's already inside the box — no need to print anything",
-                "Have it ready to hand to the courier on the collection date — no drop-off needed",
-              ])
-            : dropOffSteps(props.courier)
-        }
+        ${sectionHeading("What happens next")}
+        <p style="font-size:15px;line-height:24px;color:#374151;margin:0 0 12px;">${methodLine}</p>
+        <p style="font-size:14px;line-height:22px;color:#6b7280;margin:0 0 12px;">Employee notifications aren't turned on for this order, so here's what to pass on to ${employeeShort}:</p>
+        ${dropOffSteps(props.courier)}
+        ${portalLine}
       `;
     }
   }
 
   const body = `
-    <p style="font-size:12px;color:#9ca3af;margin:0 0 4px;">Order ${escapeHtml(props.reference)}</p>
-    <h1 style="font-size:22px;font-weight:700;color:#111827;margin:0 0 16px;">Your kit is on its way</h1>
-    <p style="font-size:14px;line-height:22px;color:#374151;margin:0 0 20px;">${escapeHtml(props.kitLabel)} for ${escapeHtml(props.companyName)} has been dispatched.</p>
+    ${eyebrow("Dispatched")}
+    <h1 style="font-size:24px;line-height:32px;font-weight:700;color:#111827;margin:0 0 12px;">${kitArticle === "an" ? "An" : "A"} ${kitLower} is on its way ${toOrFor} ${employeeShort}</h1>
+    <p style="font-size:15px;line-height:24px;color:#374151;margin:0 0 20px;">We've dispatched ${kitArticle} ${kitLower} ${toOrFor} ${employeeShort}.</p>
+    ${etaPanel}
+    ${detailsTable([
+      ["Order", props.reference],
+      ["Service", serviceLabel(props.serviceType)],
+      ["Kit", sentenceCase(props.kitLabel)],
+    ])}
     ${shippingBlock}
-    ${etaLine}
     ${nextStepsBlock}
   `;
 
-  return layout(`On its way — ${props.reference}`, body);
+  return layout(`${sentenceCase(props.kitLabel)} sent to ${props.employeeName ? firstName(props.employeeName) : "the recipient"} — ${props.reference}`, body);
 }
 
 // ---- Check-in: have you sent it back? (return orders) -------------------
@@ -820,10 +965,18 @@ type CheckinSentEmployeeStatus = "notify_off" | "no_email";
 // itself, so the link is deliberately generic -- nothing is prefilled.
 const ROYAL_MAIL_DROP_OFF_URL = "https://www.royalmail.com/find-locations?size=Medium";
 
-function findDropOffLink(): string {
-  return `<p style="margin:0 0 12px;"><a href="${ROYAL_MAIL_DROP_OFF_URL}" style="color:#2563eb;font-size:14px;text-decoration:none;font-weight:600;">Find your nearest drop-off point →</a></p>
-    <p style="font-size:13px;line-height:20px;color:#6b7280;margin:0 0 12px;">Enter your postcode to find the closest one.</p>
-    <p style="font-size:14px;line-height:22px;color:#111827;font-weight:700;margin:0 0 12px;">The label shows when to post by.</p>`;
+function findDropOffLink(asButton: boolean, courier: string | null): string {
+  // Button for the employee, since it's their main action; a plain link for
+  // the orderer, whose main action is the portal button. Restyled 20261116.
+  // DPD returns link to DPD's own Pickup finder (20261130).
+  const url = isDpdCourier(courier) ? DPD_PICKUP_URL : ROYAL_MAIL_DROP_OFF_URL;
+  const place = isDpdCourier(courier) ? "DPD Pickup point" : "drop-off point";
+  const link = asButton
+    ? primaryButton(url, `Find your nearest ${place}`)
+    : `<p style="margin:0 0 12px;"><a href="${url}" style="color:${BRAND_BLUE};font-size:15px;text-decoration:none;font-weight:600;">Find the nearest ${place} →</a></p>`;
+  return `${link}
+    <p style="font-size:13px;line-height:20px;color:#6b7280;margin:0 0 14px;${asButton ? "text-align:center;" : ""}">Enter a postcode to find the closest one.</p>
+    ${isDpdCourier(courier) ? "" : `<p style="font-size:15px;line-height:22px;color:#111827;font-weight:700;margin:0 0 14px;">The label shows when to post by.</p>`}`;
 }
 
 function deviceLabel(kitLabel: string, deviceReference: string | null): string {
@@ -852,14 +1005,31 @@ function buildCheckinSentEmail(props: {
   deviceReference: string | null;
   employeeName: string | null;
   employeeStatus: CheckinSentEmployeeStatus;
-  returnMethod: "drop_off" | "collection";
-  collectionDate: string | null;
   tier: CheckinTier;
+  courier: string | null;
 }): string {
-  const employeeDisplay = escapeHtml(props.employeeName ?? "the recipient");
-  const itemLabel = deviceLabel(props.kitLabel, props.deviceReference);
-  const employeeDirectoryLink = `<a href="${PORTAL_URL}/employees" style="color:#2563eb;text-decoration:none;">employee directory</a>`;
-  const isCollectionOverdue = props.returnMethod === "collection";
+  // Restyled 20261116 to match the brand-header dispatch emails: label above
+  // the heading, first name only in the body, order/kit in a details list,
+  // and a portal button. Returns go to the ordering company's own address,
+  // never to ReturnKits, so the copy says "sent back to you", not "back
+  // with us" (user correction 20261116).
+  const who = escapeHtml(props.employeeName ? firstName(props.employeeName) : "the recipient");
+  const Who = who.charAt(0).toUpperCase() + who.slice(1);
+  const kitValue = props.deviceReference
+    ? `${sentenceCase(props.kitLabel)} (${props.deviceReference})`
+    : sentenceCase(props.kitLabel);
+  const details = detailsTable([
+    ["Order", props.reference],
+    ["Kit", kitValue],
+  ]);
+  const employeeDirectoryLink = `<a href="${PORTAL_URL}/employees" style="color:${BRAND_BLUE};text-decoration:none;font-weight:600;">employee directory</a>`;
+  const p = (html: string) => `<p style="font-size:15px;line-height:24px;color:#374151;margin:0 0 14px;">${html}</p>`;
+  const portalButton = primaryButton(`${PORTAL_URL}/orders`, "View order in portal");
+  const whatTheyDo = `
+    ${sectionHeading(`What ${who} needs to do`)}
+    ${p(`${Who} just needs to pack the device in the mailing bag provided and drop it off at their nearest ${dropOffPlaceName(props.courier)}. Everything they need is already in the box.`)}
+    ${findDropOffLink(false, props.courier)}
+  `;
 
   // Tier 3 ("final notice", added 2026-08-26): unified copy regardless of
   // return_method -- direct requirement ("both order types") -- unlike
@@ -870,92 +1040,38 @@ function buildCheckinSentEmail(props: {
   // notified employee is the one getting emailed directly now, not the
   // customer.
   if (props.tier === 3) {
-    let bodyHtml: string;
-    if (props.employeeStatus === "notify_off") {
-      bodyHtml = `
-        <p style="font-size:14px;line-height:22px;color:#374151;margin:0 0 12px;">
-          ${escapeHtml(props.kitLabel)} still isn't back with us after several reminders on our end. We haven't been able to remind ${employeeDisplay} directly, since employee notifications weren't turned on for this order.
-        </p>
-        <p style="font-size:14px;line-height:22px;color:#374151;margin:0;">
-          This is a final nudge before we flag it as outstanding — you may want to follow up with them directly.
-        </p>
-      `;
-    } else {
-      bodyHtml = `
-        <p style="font-size:14px;line-height:22px;color:#374151;margin:0 0 12px;">
-          ${escapeHtml(props.kitLabel)} still isn't back with us after several reminders on our end. We don't have an email on file for ${employeeDisplay}, so we haven't been able to remind them directly.
-        </p>
-        <p style="font-size:14px;line-height:22px;color:#374151;margin:0;">
-          This is a final nudge before we flag it as outstanding — you may want to follow up with them directly, or add their email from the ${employeeDirectoryLink} so future reminders reach them.
-        </p>
-      `;
-    }
+    const reason =
+      props.employeeStatus === "notify_off"
+        ? `${p(`We haven't been able to remind ${who} directly, since employee notifications weren't turned on for this order.`)}
+           ${p(`This is a final nudge before we flag it as outstanding, so you may want to follow up with them directly.`)}`
+        : `${p(`We don't have an email on file for ${who}, so we haven't been able to remind them directly.`)}
+           ${p(`This is a final nudge before we flag it as outstanding. You may want to follow up with them directly, or add their email in the ${employeeDirectoryLink} so future reminders reach them.`)}`;
     const tier3Body = `
-      <p style="font-size:12px;color:#9ca3af;margin:0 0 4px;">Order ${escapeHtml(props.reference)}</p>
-      <h1 style="font-size:22px;font-weight:700;color:#111827;margin:0 0 16px;">Still outstanding</h1>
-      ${bodyHtml}
-      <p style="font-size:14px;line-height:22px;color:#374151;margin:12px 0 12px;">
-        All ${employeeDisplay} needs to do is pack the device and drop it off at their nearest Royal Mail drop-off point.
-      </p>
-      ${findDropOffLink()}
+      ${eyebrow("Final reminder")}
+      <h1 style="font-size:24px;line-height:32px;font-weight:700;color:#111827;margin:0 0 16px;">Still outstanding</h1>
+      ${p(`${Who}'s device still hasn't been sent back to you, despite several reminders.`)}
+      ${reason}
+      ${details}
+      ${whatTheyDo}
+      ${portalButton}
     `;
     return layout(`Still outstanding — ${props.reference}`, tier3Body);
   }
 
-  let heading: string;
-  let bodyHtml: string;
-
-  if (isCollectionOverdue) {
-    heading = "Collection may have been missed";
-    const dateLine = props.collectionDate ? ` around ${escapeHtml(formatDate(props.collectionDate))}` : "";
-
-    let followUp: string;
-    if (props.employeeStatus === "notify_off") {
-      followUp = `Employee notifications weren't turned on for this order, so ${employeeDisplay} hasn't heard from us about this — you may want to give them a heads-up.`;
-    } else {
-      followUp = `We don't have an email on file for ${employeeDisplay}, so they haven't heard from us about this — you may want to give them a heads-up. Add their email from the ${employeeDirectoryLink} and future updates will reach them directly.`;
-    }
-
-    bodyHtml = `
-      <p style="font-size:14px;line-height:22px;color:#374151;margin:0 0 12px;">
-        ${itemLabel} for ${escapeHtml(props.companyName)} was due to be collected${dateLine}, but we haven't had it confirmed as picked up yet.
-      </p>
-      <p style="font-size:14px;line-height:22px;color:#374151;margin:0 0 12px;">
-        ${followUp}
-      </p>
-      <p style="font-size:13px;line-height:20px;color:#6b7280;margin:0;">We're following this up on our end — no action needed from you unless you'd like to check in yourself.</p>
-    `;
-  } else {
-    heading = "Just a reminder";
-    const baseLine = `We haven't seen ${itemLabel} for ${escapeHtml(props.companyName)} come back to us yet.`;
-
-    let followUp: string;
-    if (props.employeeStatus === "notify_off") {
-      followUp = `You may want to follow up with ${employeeDisplay} directly — employee notifications weren't turned on for this order.`;
-    } else {
-      followUp = `You may want to follow up with ${employeeDisplay} directly — we don't have an email on file for them. Add one from the ${employeeDirectoryLink} and future reminders will reach them directly.`;
-    }
-
-    bodyHtml = `
-      <p style="font-size:14px;line-height:22px;color:#374151;margin:0 0 12px;">
-        ${baseLine} ${followUp}
-      </p>
-      <p style="font-size:14px;line-height:22px;color:#374151;margin:0 0 12px;">
-        ${employeeDisplay} just needs to pack the device and drop it off at their nearest Royal Mail drop-off point — everything they need is already in the box. We'll take it from there once it arrives.
-      </p>
-      ${findDropOffLink()}
-    `;
-  }
+  const followUp =
+    props.employeeStatus === "notify_off"
+      ? `You may want to follow up with them directly, as employee notifications weren't turned on for this order.`
+      : `You may want to follow up with them directly, as we don't have an email on file for them. Add one in the ${employeeDirectoryLink} and future reminders will reach them directly.`;
 
   const body = `
-    <p style="font-size:12px;color:#9ca3af;margin:0 0 4px;">Order ${escapeHtml(props.reference)}</p>
-    <h1 style="font-size:22px;font-weight:700;color:#111827;margin:0 0 16px;">${heading}</h1>
-    ${bodyHtml}
+    ${eyebrow("Reminder")}
+    <h1 style="font-size:24px;line-height:32px;font-weight:700;color:#111827;margin:0 0 16px;">Just a reminder</h1>
+    ${p(`${Who}'s device hasn't been sent back to you yet. ${followUp}`)}
+    ${details}
+    ${whatTheyDo}
+    ${portalButton}
   `;
-  const previewText = isCollectionOverdue
-    ? `Collection check — ${props.reference}`
-    : `Reminder: please drop off the device — ${props.reference}`;
-  return layout(previewText, body);
+  return layout(`Reminder: please drop off the device — ${props.reference}`, body);
 }
 
 // ---- Return in transit (return orders, added 20260814) ------------------
@@ -1015,10 +1131,21 @@ function buildEmployeeDispatchedEmail(props: {
   serviceType: string;
   courier: string;
   trackingUrl: string | null;
-  returnMethod: "drop_off" | "collection";
-  collectionDate: string | null;
+  kitLabel: string;
+  estimatedDeliveryDate: string | null;
 }): string {
   const isReturn = props.serviceType === "return";
+  const kit = escapeHtml(props.kitLabel.toLowerCase());
+  // Brand-header redesign (20261116): date in a highlight panel.
+  const etaPanel = props.estimatedDeliveryDate
+    ? highlightPanel("Estimated arrival", formatArrivalDate(props.estimatedDeliveryDate))
+    : "";
+  const questionsLine = `<p style="font-size:14px;line-height:22px;color:#6b7280;margin:20px 0 0;">Any questions, just reply to this email.</p>`;
+  // Same bold line the reminders use. Left off for DPD (monitor kits), whose
+  // returns go in at a DPD Pickup point, not a Royal Mail posting.
+  const postByLine = props.courier.toLowerCase().includes("dpd")
+    ? ""
+    : `<p style="font-size:15px;line-height:22px;color:#111827;font-weight:700;margin:0 0 12px;">The label shows when to post by.</p>`;
 
   // Rewritten 20260820 (same review as buildDispatchedEmail above): this is
   // the person who actually has the box, so this is where the real
@@ -1032,33 +1159,44 @@ function buildEmployeeDispatchedEmail(props: {
     whatNext = `<p style="font-size:14px;line-height:22px;color:#374151;margin:16px 0 0;">
          Nothing else to do once it arrives — it's ready to use.
        </p>`;
-  } else if (props.returnMethod === "collection" && props.collectionDate) {
-    whatNext = `
-      <h2 style="font-size:14px;font-weight:700;color:#111827;margin:24px 0 12px;">Sending it back</h2>
-      <p style="font-size:14px;line-height:22px;color:#374151;margin:0 0 12px;">
-        A courier (${escapeHtml(props.courier)}) will collect it from you around ${escapeHtml(formatDate(props.collectionDate))}. Courier estimates can shift by a day or so.
-      </p>
-      <p style="font-size:14px;line-height:22px;color:#374151;margin:0;">
-        Just have the device packed with the prepaid return label attached — both already inside the box — and ready to hand over. No need to arrange anything yourself.
-      </p>
-    `;
   } else {
+    // Staff-booked courier collection wording removed 20261116 (no longer
+    // offered); every return uses the drop-off steps.
     whatNext = `
-      <h2 style="font-size:14px;font-weight:700;color:#111827;margin:24px 0 12px;">Sending it back</h2>
+      ${sectionHeading("When it arrives")}
       ${dropOffSteps(props.courier)}
+      ${postByLine}
     `;
   }
 
+  // Reworded 20261116 (wording review with the user): names the kit instead
+  // of "a ReturnKits box" and says why it is coming. The arrival estimate
+  // sits in the panel below.
+  const intro = isReturn
+    ? `${escapeHtml(props.companyName)} has asked us to help you send back your work device. Your ${kit} is on its way, with packaging and a mailing bag that already has the prepaid return label on it.`
+    : `${escapeHtml(props.companyName)} has arranged a delivery for you. Your ${kit} is on its way.`;
+
   const body = `
-    <h1 style="font-size:22px;font-weight:700;color:#111827;margin:0 0 16px;">A ReturnKits box is on its way to you</h1>
-    <p style="font-size:14px;line-height:22px;color:#374151;margin:0 0 4px;">Hi ${escapeHtml(props.employeeName)},</p>
-    <p style="font-size:14px;line-height:22px;color:#374151;margin:0 0 16px;">
-      ${escapeHtml(props.companyName)} has arranged a ReturnKits delivery for you, sent via ${escapeHtml(props.courier)}.
+    ${eyebrow("On its way")}
+    <h1 style="font-size:24px;line-height:32px;font-weight:700;color:#111827;margin:0 0 16px;">Your ${kit} is on its way</h1>
+    <p style="font-size:15px;line-height:24px;color:#374151;margin:0 0 4px;">Hi ${escapeHtml(firstName(props.employeeName))},</p>
+    <p style="font-size:15px;line-height:24px;color:#374151;margin:0 0 20px;">
+      ${intro}
     </p>
+    ${etaPanel}
+    ${detailsTable([
+      ["Service", serviceLabel(props.serviceType)],
+      ["Kit", sentenceCase(props.kitLabel)],
+    ])}
     ${props.trackingUrl ? trackButton(props.trackingUrl) : ""}
     ${whatNext}
+    ${questionsLine}
   `;
-  return layout("A ReturnKits box is on its way to you", body);
+  return layout(
+    `Your ${props.kitLabel.toLowerCase()} from ${props.companyName} is on its way`,
+    body,
+    `You're receiving this because ${props.companyName} arranged a ReturnKits kit for you.`,
+  );
 }
 
 // Branches on return_method (added 20260820, same restructure as the
@@ -1093,135 +1231,69 @@ function buildEmployeeDispatchedEmail(props: {
 function buildEmployeeCheckinSentEmail(props: {
   employeeName: string;
   companyName: string | null;
-  returnMethod: "drop_off" | "collection";
-  collectionDate: string | null;
   tier: CheckinTier;
   deadlineDate: string | null;
+  courier: string | null;
 }): string {
-  const isCollectionOverdue = props.returnMethod === "collection";
-  const companyDisplay = props.companyName ? escapeHtml(props.companyName) : "your old employer";
-  const deadlineDisplay = props.deadlineDate ? escapeHtml(formatDate(props.deadlineDate)) : "the date below";
+  const place = dropOffPlaceName(props.courier);
+  // Restyled 20261116 to match the brand-header dispatch emails: label above
+  // the heading, the deadline in a highlight panel, and the drop-off finder
+  // as a button. The device goes back to the employer's own address, never
+  // to ReturnKits, so nothing here says it is "coming back to us" (user
+  // correction 20261116).
+  const companyDisplay = props.companyName ? escapeHtml(props.companyName) : "your employer";
+  const deadlineDisplay = props.deadlineDate ? escapeHtml(formatArrivalDate(props.deadlineDate)) : "the date above";
+  const first = escapeHtml(firstName(props.employeeName));
+  const p = (html: string) => `<p style="font-size:15px;line-height:24px;color:#374151;margin:0 0 14px;">${html}</p>`;
+  const muted = (html: string) => `<p style="font-size:14px;line-height:22px;color:#6b7280;margin:0 0 14px;">${html}</p>`;
+  const h1 = (text: string) => `<h1 style="font-size:24px;line-height:32px;font-weight:700;color:#111827;margin:0 0 16px;">${escapeHtml(text)}</h1>`;
+  const deadlinePanel = (label: string) => (props.deadlineDate ? highlightPanel(label, formatArrivalDate(props.deadlineDate)) : "");
+  const replyLine = p("If there's a reason this hasn't happened yet, for example the device is lost or damaged, just reply and let us know and we'll sort it from there.");
 
   let previewText: string;
   let body: string;
 
   // Tier 3 ("final notice", added 2026-08-26): fires on the 3rd send onward
-  // for this order+audience and repeats at the same cadence after that (see
-  // computeCheckinTier()'s capping comment) -- this is the escalation
-  // ceiling, not a new indefinite tier 4. Adds three things tier 1/2 never
-  // had: a real deadline date, an explicit invitation to reply if something's
-  // actually wrong (lost/damaged/etc -- the sequence had no way for the
-  // employee to signal that before), and a plain statement that the company
-  // will be told if it's still outstanding past the deadline. The collection
-  // variant deliberately keeps tier 2's "not your fault" framing rather than
-  // switching to pressure -- a missed pickup is still a courier/ops problem,
-  // not something to blame the employee for, even at the final stage.
+  // and repeats at the same cadence after that (see computeCheckinTier()).
+  // Adds a real deadline date, an invitation to reply if something's wrong,
+  // and a plain statement that the employer will be told if it's still
+  // outstanding. (The staff-booked collection variants were removed
+  // 20261116; collections are no longer offered.)
   if (props.tier === 3) {
-    if (isCollectionOverdue) {
-      previewText = "One last follow-up on your collection";
-      body = `
-        <h1 style="font-size:22px;font-weight:700;color:#111827;margin:0 0 16px;">One last follow-up</h1>
-        <p style="font-size:14px;line-height:22px;color:#374151;margin:0 0 12px;">
-          Hi ${escapeHtml(props.employeeName)}, we've followed up about this twice now, and the courier still hasn't collected your old device from you. This isn't something you've done wrong — could you make sure it's ready and waiting by ${deadlineDisplay}?
-        </p>
-        <p style="font-size:14px;line-height:22px;color:#374151;margin:0 0 12px;">
-          If it's easier, you can also rebook the collection yourself using the QR code on the instruction card inside the box.
-        </p>
-        <p style="font-size:14px;line-height:22px;color:#374151;margin:0 0 12px;">
-          If there's a reason this hasn't happened yet — device is lost, damaged, or something else — just reply and let us know, we'll sort it from there.
-        </p>
-        <p style="font-size:13px;line-height:20px;color:#6b7280;margin:0;">
-          After ${deadlineDisplay}, we'll need to let ${companyDisplay} know this is still outstanding.
-        </p>
-      `;
-    } else {
-      previewText = "One last reminder — please drop off your old device";
-      body = `
-        <h1 style="font-size:22px;font-weight:700;color:#111827;margin:0 0 16px;">One last reminder</h1>
-        <p style="font-size:14px;line-height:22px;color:#374151;margin:0 0 12px;">
-          Hi ${escapeHtml(props.employeeName)}, we've reached out about this twice now and still haven't had your old device back from ${companyDisplay}. Could you pack it and drop it off at your nearest Royal Mail drop-off point by ${deadlineDisplay}? Everything you need is already in the box.
-        </p>
-        ${findDropOffLink()}
-        <p style="font-size:14px;line-height:22px;color:#374151;margin:0 0 12px;">
-          If there's a reason this hasn't happened yet — device is lost, damaged, or something else — just reply and let us know, we'll sort it from there.
-        </p>
-        <p style="font-size:13px;line-height:20px;color:#6b7280;margin:0;">
-          After ${deadlineDisplay}, we'll need to let ${companyDisplay} know this is still outstanding.
-        </p>
-      `;
-    }
-    return layout(previewText, body);
-  }
-
-  const isFollowUp = props.tier === 2;
-
-  if (isCollectionOverdue) {
-    const dateLine = props.collectionDate ? ` around ${escapeHtml(formatDate(props.collectionDate))}` : "";
-    if (isFollowUp) {
-      previewText = "Still following up on your collection";
-      body = `
-        <h1 style="font-size:22px;font-weight:700;color:#111827;margin:0 0 16px;">Still following up on your collection</h1>
-        <p style="font-size:14px;line-height:22px;color:#374151;margin:0 0 12px;">
-          Hi ${escapeHtml(props.employeeName)}, we flagged this before — the courier still hasn't collected your old device${dateLine}.
-        </p>
-        <p style="font-size:14px;line-height:22px;color:#374151;margin:0 0 12px;">
-          Nothing different needed from you — just keep it packed and ready to hand over. We're continuing to chase this directly with the courier.
-        </p>
-        <p style="font-size:13px;line-height:20px;color:#6b7280;margin:0;">
-          One thing that can help: if it's somewhere obviously collectable (not tucked away), that makes a rescheduled pickup more likely to succeed first time.
-        </p>
-      `;
-    } else {
-      previewText = "We're following up on your collection";
-      body = `
-        <h1 style="font-size:22px;font-weight:700;color:#111827;margin:0 0 16px;">We're following up on your collection</h1>
-        <p style="font-size:14px;line-height:22px;color:#374151;margin:0 0 12px;">
-          Hi ${escapeHtml(props.employeeName)}, a courier was due to collect your old device${dateLine}, but it doesn't look like that's happened yet.
-        </p>
-        <p style="font-size:14px;line-height:22px;color:#374151;margin:0;">
-          Nothing for you to do differently — just keep it packed and ready to hand over. We're chasing this up and will let you know if anything changes.
-        </p>
-      `;
-    }
+    previewText = "One last reminder — please drop off your old device";
+    body = `
+      ${eyebrow("Final reminder")}
+      ${h1("One last reminder")}
+      ${p(`Hi ${first}, we've reached out about this twice now and your old device still hasn't been sent back to ${companyDisplay}. Please pack it in the mailing bag provided and drop it off at your nearest ${place}. Everything you need is already in the box.`)}
+      ${deadlinePanel("Please drop it off by")}
+      ${findDropOffLink(true, props.courier)}
+      ${replyLine}
+      ${muted(`After ${deadlineDisplay}, we'll need to let ${companyDisplay} know this is still outstanding.`)}
+    `;
+  } else if (props.tier === 2) {
+    previewText = "Still outstanding — please drop off your old device";
+    body = `
+      ${eyebrow("Second reminder")}
+      ${h1("Still waiting on this one")}
+      ${p(`Hi ${first}, we sent a reminder about this already, but your old device still hasn't been sent back to ${companyDisplay}.`)}
+      ${p(`Please pack it in the mailing bag provided and drop it off at your nearest ${place}. Everything you need is already in the box.`)}
+      ${findDropOffLink(true, props.courier)}
+      ${muted("Getting company devices back promptly keeps them secure and properly accounted for, and closes this out for you.")}
+    `;
   } else {
-    if (isFollowUp) {
-      // Same genericization as the first-send branch below -- "posting"
-      // assumed drop-off, which is no longer the only option.
-      previewText = "Still outstanding — please drop off your old device";
-      body = `
-        <h1 style="font-size:22px;font-weight:700;color:#111827;margin:0 0 16px;">Still waiting on this one</h1>
-        <p style="font-size:14px;line-height:22px;color:#374151;margin:0 0 12px;">
-          Hi ${escapeHtml(props.employeeName)}, we sent a reminder about this already, but we still haven't had your old device back from ${companyDisplay}.
-        </p>
-        <p style="font-size:14px;line-height:22px;color:#374151;margin:0 0 12px;">
-          Please pack it and drop it off at your nearest Royal Mail drop-off point — everything you need is already in the box.
-        </p>
-        ${findDropOffLink()}
-        <p style="font-size:13px;line-height:20px;color:#6b7280;margin:0;">
-          Getting old company devices back promptly matters — it keeps them secure and properly accounted for, and closes this out for you.
-        </p>
-      `;
-    } else {
-      // Genericized 20260821, direct follow-up from the same conversation
-      // as the Royal Mail return-model change: this used to say "please pop
-      // it in the post," which assumed drop-off specifically. Since the
-      // employee may instead have scanned the QR code in the box to book a
-      // 30p Royal Mail home collection -- and we have no visibility into
-      // which they picked (see the QR/return-model CLAUDE.md entry) -- the
-      // reminder can no longer assume either. "Everything you need is
-      // already in the box" covers both the prepaid label (drop-off) and
-      // the QR code (home collection) without committing to one.
-      previewText = "Reminder: please drop off your old device";
-      body = `
-        <h1 style="font-size:22px;font-weight:700;color:#111827;margin:0 0 16px;">Just a reminder</h1>
-        <p style="font-size:14px;line-height:22px;color:#374151;margin:0 0 12px;">
-          Hi ${escapeHtml(props.employeeName)}, please pack your old device and drop it off at your nearest Royal Mail drop-off point. Everything you need is already in the box.
-        </p>
-        ${findDropOffLink()}
-      `;
-    }
+    previewText = "Reminder: please drop off your old device";
+    body = `
+      ${eyebrow("Reminder")}
+      ${h1("Just a reminder")}
+      ${p(`Hi ${first}, please pack your old device in the mailing bag provided and drop it off at your nearest ${place}, so it can go back to ${companyDisplay}. Everything you need is already in the box.`)}
+      ${findDropOffLink(true, props.courier)}
+    `;
   }
-  return layout(previewText, body);
+  return layout(
+    previewText,
+    body,
+    `You're receiving this because ${props.companyName ?? "your employer"} arranged a ReturnKits kit for you.`,
+  );
 }
 
 // Fires alongside the customer-facing send for 'dispatched'/'checkin_sent'
@@ -1239,10 +1311,11 @@ async function sendEmployeeCopy(props: {
   courier: string | null;
   trackingUrl: string | null;
   notifyEmployee: boolean;
-  returnMethod: "drop_off" | "collection";
-  collectionDate: string | null;
+  kitLabel?: string;
+  estimatedDeliveryDate?: string | null;
 }): Promise<void> {
   if (props.type !== "dispatched" && props.type !== "checkin_sent") return;
+  const kitLabel = props.kitLabel ?? "Kit";
   // Per-order opt-in (20260813, orders.notify_employee -- off by default).
   // The person placing the order decides, order by order, whether the
   // named employee gets these nudges at all. This sits ON TOP OF the
@@ -1290,18 +1363,12 @@ async function sendEmployeeCopy(props: {
 
   const subject =
     props.type === "dispatched"
-      ? "A ReturnKits box is on its way to you"
+      ? `Your ${kitLabel.toLowerCase()} from ${props.order.company.name} is on its way`
       : tier === 3
-        ? props.returnMethod === "collection"
-          ? "One last follow-up on your collection"
-          : "One last reminder — please drop off your old device"
-        : props.returnMethod === "collection"
-          ? tier === 2
-            ? "Still following up on your collection"
-            : "We're following up on your collection"
-          : tier === 2
-            ? "Still outstanding — please drop off your old device"
-            : "Reminder: please drop off your old device";
+        ? "One last reminder — please drop off your old device"
+        : tier === 2
+          ? "Still outstanding — please drop off your old device"
+          : "Reminder: please drop off your old device";
 
   // One-shot for dispatched, scoped to this order specifically (not
   // bundle-aware like the customer confirmation -- an employee only cares
@@ -1349,16 +1416,15 @@ async function sendEmployeeCopy(props: {
           serviceType: props.order.service_type,
           courier: props.courier ?? "Courier",
           trackingUrl: props.trackingUrl,
-          returnMethod: props.returnMethod,
-          collectionDate: props.collectionDate,
+          kitLabel,
+          estimatedDeliveryDate: props.estimatedDeliveryDate ?? null,
         })
       : buildEmployeeCheckinSentEmail({
           employeeName: props.employeeName,
           companyName: props.order.company.name,
-          returnMethod: props.returnMethod,
-          collectionDate: props.collectionDate,
           tier,
           deadlineDate,
+          courier: props.courier,
         });
 
   try {
@@ -1524,7 +1590,7 @@ async function handleRequest(req: Request): Promise<Response> {
     return new Response(JSON.stringify({ error: "Unauthorized" }), { status: 401 });
   }
 
-  let body: { orderId?: unknown; type?: unknown; estimatedArrivalDate?: unknown };
+  let body: { orderId?: unknown; type?: unknown; estimatedArrivalDate?: unknown; employeeOnly?: unknown };
   try {
     body = await req.json();
   } catch {
@@ -1541,6 +1607,15 @@ async function handleRequest(req: Request): Promise<Response> {
   // expected_delivery_date field on the tracking payload. Optional --
   // falls back to a working-day estimate below when absent.
   const callerEstimatedArrivalDate = typeof body.estimatedArrivalDate === "string" ? body.estimatedArrivalDate : null;
+  // employeeOnly (added 20261130): staff resend of just the employee's
+  // "kit is on its way" copy, e.g. when notify_employee was switched on after
+  // the order was dispatched. Never touches the customer copy. Still one-shot
+  // per order: sendEmployeeCopy() skips if an employee dispatched email was
+  // already sent or delivered.
+  const employeeOnly = body.employeeOnly === true;
+  if (employeeOnly && type !== "dispatched") {
+    return new Response(JSON.stringify({ error: "employeeOnly is only supported for type 'dispatched'" }), { status: 400 });
+  }
 
   const { data: order, error: orderError } = await supabase
     .from("orders")
@@ -1608,6 +1683,46 @@ async function handleRequest(req: Request): Promise<Response> {
     return new Response(JSON.stringify({ skipped: true, reason: "notifications disabled for this event type" }), { status: 200 });
   }
 
+  if (employeeOnly) {
+    if (!o.notify_employee) {
+      return new Response(JSON.stringify({ skipped: true, reason: "employee notifications are off for this order" }), { status: 200 });
+    }
+    if (!resolvedEmployee.email) {
+      return new Response(JSON.stringify({ skipped: true, reason: "no employee email on file" }), { status: 200 });
+    }
+    let estimatedDeliveryDate: string | null = null;
+    try {
+      const { data: fallbackDate } = await supabase.rpc("add_working_days", {
+        p_start: new Date().toISOString().slice(0, 10),
+        p_n: DISPATCHED_ESTIMATED_DELIVERY_WORKING_DAYS,
+      });
+      estimatedDeliveryDate = typeof fallbackDate === "string" ? fallbackDate : null;
+    } catch (err) {
+      captureError(err, { function: "send-order-email", orderId: o.id, step: "add_working_days (employee-only resend)" });
+    }
+    await sendEmployeeCopy({
+      type,
+      order: { id: o.id, service_type: o.service_type, company: o.company },
+      employeeEmail: resolvedEmployee.email,
+      employeeName: resolvedEmployee.name,
+      courier: o.outbound_courier,
+      trackingUrl: o.outbound_tracking_url,
+      notifyEmployee: o.notify_employee,
+      kitLabel: o.kit_types?.label ?? "Kit",
+      estimatedDeliveryDate,
+    });
+    const { data: latest } = await supabase
+      .from("communication_log")
+      .select("status, recipient, created_at")
+      .eq("order_id", o.id)
+      .eq("type", "dispatched")
+      .eq("audience", "employee")
+      .order("created_at", { ascending: false })
+      .limit(1)
+      .maybeSingle();
+    return new Response(JSON.stringify({ employeeOnly: true, latest }), { status: 200 });
+  }
+
   // Recipient: the person who actually placed the order.
   let recipientEmail: string | null = null;
   if (o.created_by) {
@@ -1645,6 +1760,9 @@ async function handleRequest(req: Request): Promise<Response> {
          employees(full_name, email, address_line1, address_line2, city, postcode, country)`,
       )
       .eq("bundle_id", o.bundle_id)
+      // A kit cancelled before payment (cancel-pending-order) stays in the
+      // bundle but wasn't paid for, so it doesn't belong on the confirmation.
+      .neq("fulfilment_status", "cancelled")
       .order("created_at", { ascending: true });
 
     if (siblings && siblings.length > 0) {
@@ -1708,6 +1826,8 @@ async function handleRequest(req: Request): Promise<Response> {
   // ---- Render ----
   let subject: string;
   let html: string;
+  // Hoisted so the employee's dispatched copy shows the same estimate.
+  let dispatchedEstimatedDeliveryDate: string | null = null;
 
   if (type === "order_confirmation") {
     const refs = confirmationLines.map((l) => l.reference);
@@ -1720,7 +1840,7 @@ async function handleRequest(req: Request): Promise<Response> {
       returnAddress,
     });
   } else if (type === "dispatched") {
-    subject = `Your kit is on its way — ${o.reference}`;
+    subject = `${sentenceCase(o.kit_types?.label ?? "Kit")} sent to ${resolvedEmployee.name ? firstName(resolvedEmployee.name) : "the recipient"} — ${o.reference}`;
 
     // No live carrier ETA is available at this point (labels are bought
     // manually in Sendcloud's dashboard -- see CLAUDE.md's "Phase 6 is
@@ -1739,6 +1859,7 @@ async function handleRequest(req: Request): Promise<Response> {
       captureError(err, { function: "send-order-email", orderId: o.id, step: "add_working_days fallback (dispatched)" });
       estimatedDeliveryDate = null;
     }
+    dispatchedEstimatedDeliveryDate = estimatedDeliveryDate;
 
     html = buildDispatchedEmail({
       companyName: o.company.name,
@@ -1750,8 +1871,6 @@ async function handleRequest(req: Request): Promise<Response> {
       employeeName: resolvedEmployee.name,
       employeeAddress,
       notifyEmployee: o.notify_employee,
-      returnMethod: o.return_method,
-      collectionDate: o.collection_date,
     });
   } else if (type === "checkin_sent") {
     // Employee-first routing (added 20260827, direct user request): the
@@ -1773,34 +1892,23 @@ async function handleRequest(req: Request): Promise<Response> {
         order: { id: o.id, service_type: o.service_type, company: o.company },
         employeeEmail: resolvedEmployee.email,
         employeeName: resolvedEmployee.name,
-        courier: o.outbound_courier,
+        courier: o.return_courier ?? o.outbound_courier,
         trackingUrl: o.outbound_tracking_url,
         notifyEmployee: o.notify_employee,
-        returnMethod: o.return_method,
-        collectionDate: o.collection_date,
       });
       return new Response(JSON.stringify({ skipped: true, reason: "employee eligible, customer copy suppressed" }), { status: 200 });
     }
 
-    // orders_needing_checkin() (20260820 restructure) now only surfaces a
-    // collection-method return here once its collection_date has passed
-    // without the leg moving to in_transit/completed -- so by the time
-    // this branch runs, o.return_method === "collection" always means
-    // "this looks like a missed collection," never "collection is still
-    // pending." The subject and template both reflect that directly.
     // Tier (added 20260826, made audience-agnostic 20260827): counts prior
     // sent/delivered checkin_sent rows for this order -- see
-    // computeCheckinTier()'s own comment. Tier 3 gets a unified subject
-    // regardless of return_method (direct requirement: "both order types"
-    // share the same tier-3 copy), unlike tiers 1/2 below, which still
-    // branch on drop-off vs collection.
+    // computeCheckinTier()'s own comment. The separate "Collection check"
+    // subject for staff-booked collections was removed 20261116
+    // (collections are no longer offered).
     const customerTier = await computeCheckinTier(o.id);
     subject =
       customerTier === 3
         ? `Still outstanding — ${resolvedEmployee.name ?? "the recipient"}'s device`
-        : o.return_method === "collection"
-          ? `Collection check — ${o.reference}`
-          : `Reminder: please drop off the device — ${o.reference}`;
+        : `Reminder: please drop off the device — ${o.reference}`;
     // Reaching this point already proves !employeeEligible, so
     // employeeStatus can only ever be notify_off or no_email here -- see
     // CheckinSentEmployeeStatus's own comment for why "notified" was
@@ -1814,9 +1922,8 @@ async function handleRequest(req: Request): Promise<Response> {
       deviceReference: o.device_reference,
       employeeName: resolvedEmployee.name,
       employeeStatus,
-      returnMethod: o.return_method,
-      collectionDate: o.collection_date,
       tier: customerTier,
+      courier: o.return_courier ?? o.outbound_courier,
     });
   } else {
     // return_in_transit: no estimated arrival date (removed 20261016).
@@ -1901,8 +2008,8 @@ async function handleRequest(req: Request): Promise<Response> {
     courier: o.outbound_courier,
     trackingUrl: o.outbound_tracking_url,
     notifyEmployee: o.notify_employee,
-    returnMethod: o.return_method,
-    collectionDate: o.collection_date,
+    kitLabel: o.kit_types?.label ?? "Kit",
+    estimatedDeliveryDate: dispatchedEstimatedDeliveryDate,
   });
 
   if (!resendResp.ok) {

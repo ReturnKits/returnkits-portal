@@ -4031,6 +4031,112 @@ describe("orders_needing_checkin() — leaver_last_day gate + collection_date el
 });
 
 // ---------------------------------------------------------------------------
+// orders_needing_checkin() — failed attempts count toward the 3-day cooldown
+// (20261118: migration 20261118100000). RKL-261110-002 was re-selected hourly
+// because bounced/suppressed rows didn't count.
+// ---------------------------------------------------------------------------
+describe("orders_needing_checkin() — bounced/suppressed attempts count toward the cooldown (20261118)", () => {
+  let company: { id: string };
+  let order: { id: string };
+  const email = uniqueEmail("checkin-cooldown");
+
+  function eligible(data: unknown, orderId: string): string | undefined {
+    return (data as { order_id: string; checkin_type: string }[]).find((r) => r.order_id === orderId)?.checkin_type;
+  }
+
+  async function logAttempt(status: string, createdAt: string) {
+    const { error } = await adminClient.from("communication_log").insert({
+      company_id: company.id,
+      order_id: order.id,
+      type: "checkin_sent",
+      audience: "customer",
+      recipient: email,
+      subject: "Cooldown test",
+      status,
+      created_at: createdAt,
+    });
+    if (error) throw error;
+  }
+
+  beforeAll(async () => {
+    company = await createCompany("Checkin Cooldown Test Co");
+    const user = await createAuthUser(email);
+    await createProfile(user.id, company.id, email, "company_admin");
+    const { data: employee, error: empError } = await adminClient
+      .from("employees")
+      .insert({ company_id: company.id, full_name: "Cooldown Employee", email: "checkin-cooldown-emp@example.com", address_line1: "1 Test Street", city: "London", postcode: "E1 6AN" })
+      .select()
+      .single();
+    if (empError) throw empError;
+    const { data: addr, error: addrError } = await adminClient
+      .from("addresses")
+      .insert({ company_id: company.id, label: "HQ", address_line1: "1 Cooldown Street", city: "London", postcode: "E1 6AN" })
+      .select()
+      .single();
+    if (addrError) throw addrError;
+    const client = await clientAsUser(email);
+    const { data: orderId, error } = await client.rpc("create_order", {
+      p_kit_type_id: "laptop",
+      p_service_type: "return",
+      p_employee_id: employee!.id,
+      p_return_address_id: (addr as { id: string }).id,
+      p_return_method: "drop_off",
+    });
+    if (error) throw error;
+    order = { id: orderId as string };
+    await adminClient
+      .from("orders")
+      .update({
+        fulfilment_status: "dispatched",
+        leaver_last_day: null,
+        fulfilment_log: [{ at: "2026-08-01T09:00:00+00:00", action: "dispatched", detail: {}, actor_id: user.id }],
+      })
+      .eq("id", order.id);
+  });
+
+  afterAll(async () => {
+    await adminClient.from("communication_log").delete().eq("order_id", order.id);
+    await adminClient.from("orders").delete().eq("id", order.id);
+    await deleteAuthUserByEmail(email);
+    await adminClient.from("companies").delete().eq("id", company.id);
+  });
+
+  const hoursAgo = (n: number) => new Date(Date.now() - n * 60 * 60 * 1000).toISOString();
+
+  it("✓ with no prior attempts the order is due", async () => {
+    const { data } = await adminClient.rpc("orders_needing_checkin");
+    expect(eligible(data, order.id)).toBe("checkin_sent");
+  });
+
+  it("✗ a bounced attempt an hour ago stops the order being re-selected", async () => {
+    await logAttempt("bounced", hoursAgo(1));
+    const { data } = await adminClient.rpc("orders_needing_checkin");
+    expect(eligible(data, order.id)).toBeUndefined();
+  });
+
+  it("✗ a suppressed attempt an hour ago also stops it", async () => {
+    await adminClient.from("communication_log").delete().eq("order_id", order.id);
+    await logAttempt("suppressed", hoursAgo(1));
+    const { data } = await adminClient.rpc("orders_needing_checkin");
+    expect(eligible(data, order.id)).toBeUndefined();
+  });
+
+  it("✓ a suppressed attempt over 3 days ago lets it be retried", async () => {
+    await adminClient.from("communication_log").delete().eq("order_id", order.id);
+    await logAttempt("suppressed", hoursAgo(80));
+    const { data } = await adminClient.rpc("orders_needing_checkin");
+    expect(eligible(data, order.id)).toBe("checkin_sent");
+  });
+
+  it("✓ a transient 'failed' attempt does NOT start the cooldown (still retries)", async () => {
+    await adminClient.from("communication_log").delete().eq("order_id", order.id);
+    await logAttempt("failed", hoursAgo(1));
+    const { data } = await adminClient.rpc("orders_needing_checkin");
+    expect(eligible(data, order.id)).toBe("checkin_sent");
+  });
+});
+
+// ---------------------------------------------------------------------------
 // orders_needing_checkin() — 3-working-day start + skip once return leg starts
 // (20261014: migrations 20261014100000 and 20261014110000)
 // ---------------------------------------------------------------------------
@@ -5534,7 +5640,7 @@ describe("Volume discounts — tiered Laptop credit pricing and bundled Enhanced
   });
 
   describe("create_order() redemption: bundled cover auto-attach", () => {
-    it("✓ baseline regression: with Volume discounts OFF, redeeming a Laptop credit attaches no cover", async () => {
+    it("✓ with Volume discounts OFF, redeeming a Laptop credit still gets the free £500 cover (changed 20261116)", async () => {
       await adminClient.from("companies").update({ volume_discounts_enabled: false }).eq("id", companyB.id);
       await adminClient.from("credit_ledger").insert({
         company_id: companyB.id,
@@ -5566,8 +5672,9 @@ describe("Volume discounts — tiered Laptop credit pricing and bundled Enhanced
         .select("cover_tier_id, cover_price_ex_vat_pence, payment_status")
         .eq("id", orderId as string)
         .single();
-      expect(order?.cover_tier_id).toBeNull();
-      expect(order?.cover_price_ex_vat_pence).toBeNull();
+      // Changed 20261116: every Laptop order includes the £500 cover free, volume discounts or not.
+      expect(order?.cover_tier_id).toBe("up_to_500");
+      expect(order?.cover_price_ex_vat_pence).toBe(0);
       expect(order?.payment_status).toBe("paid");
     });
 
@@ -5620,7 +5727,8 @@ describe("Volume discounts — tiered Laptop credit pricing and bundled Enhanced
         p_kit_type_id: "laptop",
         p_service_type: "ship_to_new_employee",
         p_employee_id: employeeA.id,
-        p_cover_tier_id: "up_to_500",
+        // A paid tier: up_to_500 is the included tier since 20261116 and is allowed.
+        p_cover_tier_id: "up_to_1000",
         p_pay_with_credit: true,
       });
       expect(error).not.toBeNull();
@@ -6996,5 +7104,355 @@ describe("Multi-parcel tracking — order_tracking_numbers + add/remove RPCs + S
       expect(data?.matched).toBe(false);
       expect(data?.reason).toMatch(/stale poll result/);
     });
+  });
+});
+
+describe("create_bundle_order() — several kits as one bundle, all or nothing (20261116)", () => {
+  let companyA: { id: string };
+  let companyB: { id: string };
+  const a1Email = uniqueEmail("bnd-a1");
+  const a2Email = uniqueEmail("bnd-a2");
+  const bEmail = uniqueEmail("bnd-b1");
+  let employeeA: { id: string };
+  let employeeB: { id: string };
+  let addressA: { id: string };
+  let bundle: { bundle_id: string; bundle_reference: string; order_ids: string[] };
+
+  beforeAll(async () => {
+    companyA = await createCompany("Bundle Test Co A");
+    companyB = await createCompany("Bundle Test Co B");
+    const a1 = await createAuthUser(a1Email);
+    const a2 = await createAuthUser(a2Email);
+    const b1 = await createAuthUser(bEmail);
+    await createProfile(a1.id, companyA.id, a1Email, "company_admin");
+    await createProfile(a2.id, companyA.id, a2Email, "company_member");
+    await createProfile(b1.id, companyB.id, bEmail, "company_admin");
+
+    const { data: emp, error: empErr } = await adminClient
+      .from("employees")
+      .insert({ company_id: companyA.id, full_name: "Bundle Leaver", email: "leaver@example.com", address_line1: "1 Test Street", city: "London", postcode: "E1 6AN" })
+      .select()
+      .single();
+    if (empErr) throw empErr;
+    employeeA = emp as { id: string };
+
+    const { data: empB, error: empBErr } = await adminClient
+      .from("employees")
+      .insert({ company_id: companyB.id, full_name: "Other Co Person", address_line1: "9 Test Street", city: "Leeds", postcode: "LS1 1AA" })
+      .select()
+      .single();
+    if (empBErr) throw empBErr;
+    employeeB = empB as { id: string };
+
+    const { data: addr, error: addrErr } = await adminClient
+      .from("addresses")
+      .insert({ company_id: companyA.id, label: "HQ", address_line1: "2 Test Street", city: "London", postcode: "E1 6AN" })
+      .select()
+      .single();
+    if (addrErr) throw addrErr;
+    addressA = addr as { id: string };
+
+    const client = await clientAsUser(a1Email);
+    const { data, error } = await client.rpc("create_bundle_order", {
+      p_items: [
+        { kit_type_id: "laptop", service_type: "return", employee_id: employeeA.id, return_address_id: addressA.id, cover_tier_id: "up_to_500" },
+        { kit_type_id: "monitor", service_type: "return", employee_id: employeeA.id, return_address_id: addressA.id },
+        {
+          kit_type_id: "phone",
+          service_type: "ship_to_new_employee",
+          employee_name: "New Starter",
+          employee_address_line1: "3 Test Street",
+          employee_city: "Bristol",
+          employee_postcode: "BS1 1AA",
+        },
+      ],
+    });
+    if (error) throw error;
+    bundle = data as typeof bundle;
+  });
+
+  afterAll(async () => {
+    await adminClient.from("orders").delete().in("company_id", [companyA.id, companyB.id]);
+    await adminClient.from("invoices").delete().in("company_id", [companyA.id, companyB.id]);
+    await adminClient.from("bundles").delete().in("company_id", [companyA.id, companyB.id]);
+    for (const email of [a1Email, a2Email, bEmail]) {
+      await deleteAuthUserByEmail(email);
+    }
+    await adminClient.from("companies").delete().in("id", [companyA.id, companyB.id]);
+  });
+
+  it("creates one BND bundle with every kit attached, pending payment, in item order", async () => {
+    expect(bundle.bundle_reference).toMatch(/^BND-\d{6}-\d{3,}$/);
+    expect(bundle.order_ids).toHaveLength(3);
+
+    const { data, error } = await adminClient
+      .from("orders")
+      .select("id, bundle_id, company_id, kit_type_id, payment_status, cover_tier_id, cover_price_ex_vat_pence, paid_with_credit")
+      .eq("bundle_id", bundle.bundle_id);
+    expect(error).toBeNull();
+    expect(data).toHaveLength(3);
+    for (const row of data!) {
+      expect(row.company_id).toBe(companyA.id);
+      expect(row.payment_status).toBe("pending");
+      expect(row.paid_with_credit).toBe(false);
+    }
+    const byId = new Map(data!.map((r) => [r.id, r]));
+    expect(bundle.order_ids.map((id) => byId.get(id)?.kit_type_id)).toEqual(["laptop", "monitor", "phone"]);
+    const laptop = byId.get(bundle.order_ids[0])!;
+    expect(laptop.cover_tier_id).toBe("up_to_500");
+    // up_to_500 is the Laptop's included tier, free since 20261116.
+    expect(laptop.cover_price_ex_vat_pence).toBe(0);
+    expect(byId.get(bundle.order_ids[1])!.cover_tier_id).toBeNull();
+  });
+
+  it("✓ collaboration: user 2 in company A CAN see the bundle and all its orders user 1 placed", async () => {
+    const client = await clientAsUser(a2Email);
+    const { data: b } = await client.from("bundles").select("id, reference").eq("id", bundle.bundle_id);
+    expect(b?.[0]?.reference).toBe(bundle.bundle_reference);
+    const { data: o } = await client.from("orders").select("id").eq("bundle_id", bundle.bundle_id);
+    expect(o).toHaveLength(3);
+  });
+
+  it("✗ isolation: a user in company B cannot see company A's bundle or its orders", async () => {
+    const client = await clientAsUser(bEmail);
+    const { data: b } = await client.from("bundles").select("id").eq("id", bundle.bundle_id);
+    expect(b).toEqual([]);
+    const { data: o } = await client.from("orders").select("id").eq("bundle_id", bundle.bundle_id);
+    expect(o).toEqual([]);
+  });
+
+  it("✗ all or nothing: one invalid kit rolls back the bundle and every earlier order", async () => {
+    const { count: bundlesBefore } = await adminClient
+      .from("bundles").select("id", { count: "exact", head: true }).eq("company_id", companyA.id);
+    const { count: ordersBefore } = await adminClient
+      .from("orders").select("id", { count: "exact", head: true }).eq("company_id", companyA.id);
+
+    const client = await clientAsUser(a1Email);
+    const { error } = await client.rpc("create_bundle_order", {
+      p_items: [
+        { kit_type_id: "laptop", service_type: "return", employee_id: employeeA.id, return_address_id: addressA.id },
+        // Return order with no return address — create_order rejects it.
+        { kit_type_id: "monitor", service_type: "return", employee_id: employeeA.id },
+      ],
+    });
+    expect(error).not.toBeNull();
+    expect(error!.message).toMatch(/^Kit 2:/);
+
+    const { count: bundlesAfter } = await adminClient
+      .from("bundles").select("id", { count: "exact", head: true }).eq("company_id", companyA.id);
+    const { count: ordersAfter } = await adminClient
+      .from("orders").select("id", { count: "exact", head: true }).eq("company_id", companyA.id);
+    expect(bundlesAfter).toBe(bundlesBefore);
+    expect(ordersAfter).toBe(ordersBefore);
+  });
+
+  it("✗ isolation: company B cannot put company A's employee in a bundle", async () => {
+    const client = await clientAsUser(bEmail);
+    const { error } = await client.rpc("create_bundle_order", {
+      p_items: [
+        { kit_type_id: "laptop", service_type: "ship_to_new_employee", employee_id: employeeB.id },
+        { kit_type_id: "laptop", service_type: "ship_to_new_employee", employee_id: employeeA.id },
+      ],
+    });
+    expect(error).not.toBeNull();
+    const { count } = await adminClient
+      .from("bundles").select("id", { count: "exact", head: true }).eq("company_id", companyB.id);
+    expect(count).toBe(0);
+  });
+
+  it("✗ bundles are card-only: pay_with_credit is rejected", async () => {
+    const client = await clientAsUser(a1Email);
+    const { error } = await client.rpc("create_bundle_order", {
+      p_items: [
+        { kit_type_id: "laptop", service_type: "ship_to_new_employee", employee_id: employeeA.id, pay_with_credit: true },
+        { kit_type_id: "phone", service_type: "ship_to_new_employee", employee_id: employeeA.id },
+      ],
+    });
+    expect(error).not.toBeNull();
+    expect(error!.message).toMatch(/paid by card/);
+  });
+
+  it("✗ a bundle needs 2-50 kits", async () => {
+    const client = await clientAsUser(a1Email);
+    const one = await client.rpc("create_bundle_order", {
+      p_items: [{ kit_type_id: "laptop", service_type: "ship_to_new_employee", employee_id: employeeA.id }],
+    });
+    expect(one.error).not.toBeNull();
+    const notArray = await client.rpc("create_bundle_order", { p_items: { kit_type_id: "laptop" } });
+    expect(notArray.error).not.toBeNull();
+  });
+
+  it("✗ anon cannot call create_bundle_order()", async () => {
+    const { error } = await anonClient.rpc("create_bundle_order", {
+      p_items: [
+        { kit_type_id: "laptop", service_type: "ship_to_new_employee", employee_id: employeeA.id },
+        { kit_type_id: "phone", service_type: "ship_to_new_employee", employee_id: employeeA.id },
+      ],
+    });
+    expect(error).not.toBeNull();
+  });
+
+  it("paying the bundle in one record_stripe_payment() marks every order paid under one invoice", async () => {
+    const { data: invoiceId, error } = await adminClient.rpc("record_stripe_payment", {
+      p_event_id: `evt_bundle_${crypto.randomUUID()}`,
+      p_event_type: "checkout.session.completed",
+      p_checkout_session_id: `cs_test_${crypto.randomUUID()}`,
+      p_payment_intent_id: `pi_test_${crypto.randomUUID()}`,
+      p_company_id: companyA.id,
+      p_order_ids: bundle.order_ids,
+      p_subtotal_ex_vat_pence: 1,
+      p_vat_pence: 0,
+      p_total_inc_vat_pence: 1,
+    });
+    expect(error).toBeNull();
+    const { data } = await adminClient.from("orders").select("payment_status, invoice_id").in("id", bundle.order_ids);
+    expect(data).toHaveLength(3);
+    for (const row of data!) {
+      expect(row.payment_status).toBe("paid");
+      expect(row.invoice_id).toBe(invoiceId);
+    }
+  });
+
+  it("the confirmation-email trigger functions are not callable by anon/authenticated", async () => {
+    const { data, error } = await adminClient
+      .from("internal_function_grant_leaks")
+      .select("*")
+      .in("routine_name", ["on_order_inserted_paid_send_confirmation", "on_order_paid_send_confirmation"]);
+    expect(error).toBeNull();
+    expect(data).toEqual([]);
+  });
+});
+
+describe("Included Enhanced Cover — every new Laptop order gets £500 cover free (20261116)", () => {
+  let company: { id: string };
+  const email = uniqueEmail("inc-cover");
+  let staffId: string;
+  const staffEmail = uniqueEmail("inc-cover-staff");
+  let employee: { id: string };
+
+  async function orderRow(id: string) {
+    const { data, error } = await adminClient
+      .from("orders")
+      .select("kit_type_id, price_ex_vat_pence, cover_tier_id, cover_price_ex_vat_pence, payment_status, paid_with_credit, cover_paid_separately")
+      .eq("id", id)
+      .single();
+    if (error) throw error;
+    return data!;
+  }
+
+  beforeAll(async () => {
+    company = await createCompany("Included Cover Co");
+    const user = await createAuthUser(email);
+    await createProfile(user.id, company.id, email, "company_admin");
+    const staff = await createAuthUser(staffEmail);
+    await createProfile(staff.id, null, staffEmail, "internal_admin");
+    staffId = staff.id;
+
+    const { data: emp, error } = await adminClient
+      .from("employees")
+      .insert({ company_id: company.id, full_name: "Cover Person", address_line1: "1 Test Street", city: "London", postcode: "E1 6AN" })
+      .select()
+      .single();
+    if (error) throw error;
+    employee = emp as { id: string };
+  });
+
+  afterAll(async () => {
+    await adminClient.from("orders").delete().eq("company_id", company.id);
+    await adminClient.from("credit_ledger").delete().eq("company_id", company.id);
+    await deleteAuthUserByEmail(email);
+    await deleteAuthUserByEmail(staffEmail);
+    await adminClient.from("companies").delete().eq("id", company.id);
+  });
+
+  it("kit_types says which tier is included: Laptop -> up_to_500, Phone/Monitor -> none", async () => {
+    const client = await clientAsUser(email);
+    const { data, error } = await client.from("kit_types").select("id, included_cover_tier_id").in("id", ["laptop", "phone", "monitor"]);
+    expect(error).toBeNull();
+    const byId = Object.fromEntries(data!.map((k) => [k.id, k.included_cover_tier_id]));
+    expect(byId).toEqual({ laptop: "up_to_500", phone: null, monitor: null });
+  });
+
+  it("✗ a signed-in customer cannot change which tier is included", async () => {
+    const client = await clientAsUser(email);
+    await client.from("kit_types").update({ included_cover_tier_id: "up_to_2000" }).eq("id", "laptop");
+    const { data } = await adminClient.from("kit_types").select("included_cover_tier_id").eq("id", "laptop").single();
+    expect(data?.included_cover_tier_id).toBe("up_to_500");
+  });
+
+  it("✓ a card-paid Laptop order with no cover chosen gets up_to_500 at £0 and the kit price is unchanged", async () => {
+    const client = await clientAsUser(email);
+    const { data: id, error } = await client.rpc("create_order", {
+      p_kit_type_id: "laptop", p_service_type: "ship_to_new_employee", p_employee_id: employee.id,
+    });
+    expect(error).toBeNull();
+    const o = await orderRow(id as string);
+    expect(o).toMatchObject({ cover_tier_id: "up_to_500", cover_price_ex_vat_pence: 0, payment_status: "pending", price_ex_vat_pence: 6500 });
+  });
+
+  it("✓ explicitly choosing up_to_500 on a Laptop is also free", async () => {
+    const client = await clientAsUser(email);
+    const { data: id, error } = await client.rpc("create_order", {
+      p_kit_type_id: "laptop", p_service_type: "ship_to_new_employee", p_employee_id: employee.id, p_cover_tier_id: "up_to_500",
+    });
+    expect(error).toBeNull();
+    expect(await orderRow(id as string)).toMatchObject({ cover_tier_id: "up_to_500", cover_price_ex_vat_pence: 0 });
+  });
+
+  it("✓ choosing a higher tier on a Laptop is charged at its full price and replaces the included cover", async () => {
+    const client = await clientAsUser(email);
+    const { data: id, error } = await client.rpc("create_order", {
+      p_kit_type_id: "laptop", p_service_type: "ship_to_new_employee", p_employee_id: employee.id, p_cover_tier_id: "up_to_1000",
+    });
+    expect(error).toBeNull();
+    expect(await orderRow(id as string)).toMatchObject({ cover_tier_id: "up_to_1000", cover_price_ex_vat_pence: 1000 });
+  });
+
+  it("✓ Phone and Monitor orders get no cover unless chosen, and up_to_500 is still charged there", async () => {
+    const client = await clientAsUser(email);
+    const phone = await client.rpc("create_order", { p_kit_type_id: "phone", p_service_type: "ship_to_new_employee", p_employee_id: employee.id });
+    expect(phone.error).toBeNull();
+    expect(await orderRow(phone.data as string)).toMatchObject({ cover_tier_id: null, cover_price_ex_vat_pence: null });
+
+    const monitor = await client.rpc("create_order", {
+      p_kit_type_id: "monitor", p_service_type: "ship_to_new_employee", p_employee_id: employee.id, p_cover_tier_id: "up_to_500",
+    });
+    expect(monitor.error).toBeNull();
+    expect(await orderRow(monitor.data as string)).toMatchObject({ cover_tier_id: "up_to_500", cover_price_ex_vat_pence: 500 });
+  });
+
+  it("✓ a credit-paid Laptop order includes the cover (volume discounts off), with or without naming the tier", async () => {
+    await adminClient.from("credit_ledger").insert({
+      company_id: company.id, kit_type_id: "laptop", transaction_type: "purchase", direction: "credit",
+      quantity: 2, balance_after: 2, reason: "seed for included-cover credit test",
+    });
+    const client = await clientAsUser(email);
+    const a = await client.rpc("create_order", {
+      p_kit_type_id: "laptop", p_service_type: "ship_to_new_employee", p_employee_id: employee.id, p_pay_with_credit: true,
+    });
+    expect(a.error).toBeNull();
+    expect(await orderRow(a.data as string)).toMatchObject({
+      cover_tier_id: "up_to_500", cover_price_ex_vat_pence: 0, payment_status: "paid", paid_with_credit: true, cover_paid_separately: false,
+    });
+
+    const b = await client.rpc("create_order", {
+      p_kit_type_id: "laptop", p_service_type: "ship_to_new_employee", p_employee_id: employee.id, p_pay_with_credit: true, p_cover_tier_id: "up_to_500",
+    });
+    expect(b.error).toBeNull();
+    expect(await orderRow(b.data as string)).toMatchObject({ cover_tier_id: "up_to_500", cover_price_ex_vat_pence: 0, paid_with_credit: true });
+  });
+
+  it("✓ staff-created Laptop orders (create_internal_order) follow the same rule; Phone does not", async () => {
+    const laptop = await adminClient.rpc("create_internal_order", {
+      p_company_id: company.id, p_actor_id: staffId, p_kit_type_id: "laptop", p_service_type: "ship_to_new_employee", p_employee_id: employee.id,
+    });
+    expect(laptop.error).toBeNull();
+    expect(await orderRow(laptop.data as string)).toMatchObject({ cover_tier_id: "up_to_500", cover_price_ex_vat_pence: 0 });
+
+    const phone = await adminClient.rpc("create_internal_order", {
+      p_company_id: company.id, p_actor_id: staffId, p_kit_type_id: "phone", p_service_type: "ship_to_new_employee", p_employee_id: employee.id,
+    });
+    expect(phone.error).toBeNull();
+    expect(await orderRow(phone.data as string)).toMatchObject({ cover_tier_id: null });
   });
 });
