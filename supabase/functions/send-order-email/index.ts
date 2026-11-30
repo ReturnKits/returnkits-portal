@@ -259,8 +259,19 @@ function addWorkingDaysFallback(start: Date, n: number): Date {
 function courierGuidanceUrl(courier: string | null): string | null {
   const c = (courier ?? "").toLowerCase();
   if (c.includes("royal mail")) return "https://www.postoffice.co.uk/branch-finder";
-  if (c.includes("dpd")) return "https://www.dpd.co.uk/service/pickup";
+  if (c.includes("dpd")) return DPD_PICKUP_URL;
   return null;
+}
+
+// DPD (Monitor kits) returns are dropped at a DPD Pickup point, never Royal
+// Mail (user correction 20261130). Anything that isn't DPD keeps the Royal
+// Mail wording, which is the standard return model.
+const DPD_PICKUP_URL = "https://pickup.dpd.co.uk/";
+function isDpdCourier(courier: string | null | undefined): boolean {
+  return (courier ?? "").toLowerCase().includes("dpd");
+}
+function dropOffPlaceName(courier: string | null | undefined): string {
+  return isDpdCourier(courier) ? "DPD Pickup point" : "Royal Mail drop-off point";
 }
 
 // "Laptop Kit" -> "Laptop kit", for a kit name that opens a subject line.
@@ -375,7 +386,14 @@ const BRAND_BLUE = "#2563eb";
 // border from shorthand (`border: 1px solid ...`) to the same three-property
 // longhand already proven to work on the <hr> below -- Word's CSS parser
 // drops shorthand border on tables even when it paints bgcolor correctly.
-function layout(previewText: string, bodyHtml: string): string {
+// footerNote (added 20261126): the "why you're getting this" line. Defaults
+// to the orderer's wording; employee emails pass their own, since the
+// employee didn't place the order.
+function layout(
+  previewText: string,
+  bodyHtml: string,
+  footerNote = "You're receiving this because you placed an order with ReturnKits.",
+): string {
   return `<!DOCTYPE html>
 <html xmlns="http://www.w3.org/1999/xhtml" xmlns:v="urn:schemas-microsoft-com:vml" xmlns:o="urn:schemas-microsoft-com:office:office">
 <head>
@@ -424,7 +442,7 @@ td { mso-line-height-rule: exactly; }
                 &nbsp;·&nbsp;
                 <a href="mailto:support@returnkits.com" style="color:#9ca3af;text-decoration:none;">support@returnkits.com</a>
               </p>
-              <p style="font-size:11px;color:#c4c8ce;margin:0;">UK Nationwide IT Asset Recovery. You're receiving this because you placed an order with ReturnKits.</p>
+              <p style="font-size:11px;color:#c4c8ce;margin:0;">UK Nationwide IT Asset Recovery. ${escapeHtml(footerNote)}</p>
             </td>
           </tr>
         </table>
@@ -773,21 +791,23 @@ function formatArrivalDate(iso: string): string {
 // to touch pricing/invoicing.
 function dropOffSteps(courier: string): string {
   const guidanceUrl = courierGuidanceUrl(courier);
-  const isDpd = courier.toLowerCase().includes("dpd");
+  const isDpd = isDpdCourier(courier);
   return `
     ${numberedSteps([
       "Pack the device securely using the materials enclosed in the kit",
       // The prepaid label comes already applied to the mailing bag
       // (confirmed by the user 20261116), so there's nothing to attach.
       "Seal it in the mailing bag provided — the prepaid return label is already on it, so there's nothing to print or attach",
-      guidanceUrl
-        ? `Drop it off with ${escapeHtml(courier)}${isDpd ? " (use the link below to arrange a collection)" : " (use the link below to find a drop-off point)"}`
-        : `Drop it off with ${escapeHtml(courier)}`,
+      isDpd
+        ? "Drop it off at your nearest DPD Pickup point (use the link below to find one)"
+        : guidanceUrl
+          ? `Drop it off with ${escapeHtml(courier)} (use the link below to find a drop-off point)`
+          : `Drop it off with ${escapeHtml(courier)}`,
     ])}
-    ${guidanceUrl ? `<p style="margin:0 0 20px;"><a href="${escapeHtml(guidanceUrl)}" style="color:#2563eb;font-size:13px;text-decoration:none;font-weight:600;">${isDpd ? "Arrange a DPD collection" : "Find a drop-off point"} →</a></p>` : ""}
-    <p style="font-size:14px;line-height:22px;color:#374151;margin:0 0 20px;">
+    ${guidanceUrl ? `<p style="margin:0 0 20px;"><a href="${escapeHtml(guidanceUrl)}" style="color:#2563eb;font-size:13px;text-decoration:none;font-weight:600;">${isDpd ? "Find a DPD Pickup point" : "Find a drop-off point"} →</a></p>` : ""}
+    ${isDpd ? "" : `<p style="font-size:14px;line-height:22px;color:#374151;margin:0 0 20px;">
       Prefer someone to collect it instead? Scan the QR code on the instruction card inside the box to book a Royal Mail home collection for 30p — pick a day you know you'll be in.
-    </p>
+    </p>`}
   `;
 }
 
@@ -945,15 +965,18 @@ type CheckinSentEmployeeStatus = "notify_off" | "no_email";
 // itself, so the link is deliberately generic -- nothing is prefilled.
 const ROYAL_MAIL_DROP_OFF_URL = "https://www.royalmail.com/find-locations?size=Medium";
 
-function findDropOffLink(asButton: boolean): string {
+function findDropOffLink(asButton: boolean, courier: string | null): string {
   // Button for the employee, since it's their main action; a plain link for
   // the orderer, whose main action is the portal button. Restyled 20261116.
+  // DPD returns link to DPD's own Pickup finder (20261130).
+  const url = isDpdCourier(courier) ? DPD_PICKUP_URL : ROYAL_MAIL_DROP_OFF_URL;
+  const place = isDpdCourier(courier) ? "DPD Pickup point" : "drop-off point";
   const link = asButton
-    ? primaryButton(ROYAL_MAIL_DROP_OFF_URL, "Find your nearest drop-off point")
-    : `<p style="margin:0 0 12px;"><a href="${ROYAL_MAIL_DROP_OFF_URL}" style="color:${BRAND_BLUE};font-size:15px;text-decoration:none;font-weight:600;">Find the nearest drop-off point →</a></p>`;
+    ? primaryButton(url, `Find your nearest ${place}`)
+    : `<p style="margin:0 0 12px;"><a href="${url}" style="color:${BRAND_BLUE};font-size:15px;text-decoration:none;font-weight:600;">Find the nearest ${place} →</a></p>`;
   return `${link}
     <p style="font-size:13px;line-height:20px;color:#6b7280;margin:0 0 14px;${asButton ? "text-align:center;" : ""}">Enter a postcode to find the closest one.</p>
-    <p style="font-size:15px;line-height:22px;color:#111827;font-weight:700;margin:0 0 14px;">The label shows when to post by.</p>`;
+    ${isDpdCourier(courier) ? "" : `<p style="font-size:15px;line-height:22px;color:#111827;font-weight:700;margin:0 0 14px;">The label shows when to post by.</p>`}`;
 }
 
 function deviceLabel(kitLabel: string, deviceReference: string | null): string {
@@ -983,6 +1006,7 @@ function buildCheckinSentEmail(props: {
   employeeName: string | null;
   employeeStatus: CheckinSentEmployeeStatus;
   tier: CheckinTier;
+  courier: string | null;
 }): string {
   // Restyled 20261116 to match the brand-header dispatch emails: label above
   // the heading, first name only in the body, order/kit in a details list,
@@ -1003,8 +1027,8 @@ function buildCheckinSentEmail(props: {
   const portalButton = primaryButton(`${PORTAL_URL}/orders`, "View order in portal");
   const whatTheyDo = `
     ${sectionHeading(`What ${who} needs to do`)}
-    ${p(`${Who} just needs to pack the device in the mailing bag provided and drop it off at their nearest Royal Mail drop-off point. Everything they need is already in the box.`)}
-    ${findDropOffLink(false)}
+    ${p(`${Who} just needs to pack the device in the mailing bag provided and drop it off at their nearest ${dropOffPlaceName(props.courier)}. Everything they need is already in the box.`)}
+    ${findDropOffLink(false, props.courier)}
   `;
 
   // Tier 3 ("final notice", added 2026-08-26): unified copy regardless of
@@ -1117,8 +1141,8 @@ function buildEmployeeDispatchedEmail(props: {
     ? highlightPanel("Estimated arrival", formatArrivalDate(props.estimatedDeliveryDate))
     : "";
   const questionsLine = `<p style="font-size:14px;line-height:22px;color:#6b7280;margin:20px 0 0;">Any questions, just reply to this email.</p>`;
-  // Same bold line the reminders use. Left off for DPD (monitor kits), where
-  // the return is a booked collection rather than a posting.
+  // Same bold line the reminders use. Left off for DPD (monitor kits), whose
+  // returns go in at a DPD Pickup point, not a Royal Mail posting.
   const postByLine = props.courier.toLowerCase().includes("dpd")
     ? ""
     : `<p style="font-size:15px;line-height:22px;color:#111827;font-weight:700;margin:0 0 12px;">The label shows when to post by.</p>`;
@@ -1168,7 +1192,11 @@ function buildEmployeeDispatchedEmail(props: {
     ${whatNext}
     ${questionsLine}
   `;
-  return layout(`Your ${props.kitLabel.toLowerCase()} from ${props.companyName} is on its way`, body);
+  return layout(
+    `Your ${props.kitLabel.toLowerCase()} from ${props.companyName} is on its way`,
+    body,
+    `You're receiving this because ${props.companyName} arranged a ReturnKits kit for you.`,
+  );
 }
 
 // Branches on return_method (added 20260820, same restructure as the
@@ -1205,7 +1233,9 @@ function buildEmployeeCheckinSentEmail(props: {
   companyName: string | null;
   tier: CheckinTier;
   deadlineDate: string | null;
+  courier: string | null;
 }): string {
+  const place = dropOffPlaceName(props.courier);
   // Restyled 20261116 to match the brand-header dispatch emails: label above
   // the heading, the deadline in a highlight panel, and the drop-off finder
   // as a button. The device goes back to the employer's own address, never
@@ -1234,9 +1264,9 @@ function buildEmployeeCheckinSentEmail(props: {
     body = `
       ${eyebrow("Final reminder")}
       ${h1("One last reminder")}
-      ${p(`Hi ${first}, we've reached out about this twice now and your old device still hasn't been sent back to ${companyDisplay}. Please pack it in the mailing bag provided and drop it off at your nearest Royal Mail drop-off point. Everything you need is already in the box.`)}
+      ${p(`Hi ${first}, we've reached out about this twice now and your old device still hasn't been sent back to ${companyDisplay}. Please pack it in the mailing bag provided and drop it off at your nearest ${place}. Everything you need is already in the box.`)}
       ${deadlinePanel("Please drop it off by")}
-      ${findDropOffLink(true)}
+      ${findDropOffLink(true, props.courier)}
       ${replyLine}
       ${muted(`After ${deadlineDisplay}, we'll need to let ${companyDisplay} know this is still outstanding.`)}
     `;
@@ -1246,8 +1276,8 @@ function buildEmployeeCheckinSentEmail(props: {
       ${eyebrow("Second reminder")}
       ${h1("Still waiting on this one")}
       ${p(`Hi ${first}, we sent a reminder about this already, but your old device still hasn't been sent back to ${companyDisplay}.`)}
-      ${p("Please pack it in the mailing bag provided and drop it off at your nearest Royal Mail drop-off point. Everything you need is already in the box.")}
-      ${findDropOffLink(true)}
+      ${p(`Please pack it in the mailing bag provided and drop it off at your nearest ${place}. Everything you need is already in the box.`)}
+      ${findDropOffLink(true, props.courier)}
       ${muted("Getting company devices back promptly keeps them secure and properly accounted for, and closes this out for you.")}
     `;
   } else {
@@ -1255,11 +1285,15 @@ function buildEmployeeCheckinSentEmail(props: {
     body = `
       ${eyebrow("Reminder")}
       ${h1("Just a reminder")}
-      ${p(`Hi ${first}, please pack your old device in the mailing bag provided and drop it off at your nearest Royal Mail drop-off point, so it can go back to ${companyDisplay}. Everything you need is already in the box.`)}
-      ${findDropOffLink(true)}
+      ${p(`Hi ${first}, please pack your old device in the mailing bag provided and drop it off at your nearest ${place}, so it can go back to ${companyDisplay}. Everything you need is already in the box.`)}
+      ${findDropOffLink(true, props.courier)}
     `;
   }
-  return layout(previewText, body);
+  return layout(
+    previewText,
+    body,
+    `You're receiving this because ${props.companyName ?? "your employer"} arranged a ReturnKits kit for you.`,
+  );
 }
 
 // Fires alongside the customer-facing send for 'dispatched'/'checkin_sent'
@@ -1390,6 +1424,7 @@ async function sendEmployeeCopy(props: {
           companyName: props.order.company.name,
           tier,
           deadlineDate,
+          courier: props.courier,
         });
 
   try {
@@ -1555,7 +1590,7 @@ async function handleRequest(req: Request): Promise<Response> {
     return new Response(JSON.stringify({ error: "Unauthorized" }), { status: 401 });
   }
 
-  let body: { orderId?: unknown; type?: unknown; estimatedArrivalDate?: unknown };
+  let body: { orderId?: unknown; type?: unknown; estimatedArrivalDate?: unknown; employeeOnly?: unknown };
   try {
     body = await req.json();
   } catch {
@@ -1572,6 +1607,15 @@ async function handleRequest(req: Request): Promise<Response> {
   // expected_delivery_date field on the tracking payload. Optional --
   // falls back to a working-day estimate below when absent.
   const callerEstimatedArrivalDate = typeof body.estimatedArrivalDate === "string" ? body.estimatedArrivalDate : null;
+  // employeeOnly (added 20261130): staff resend of just the employee's
+  // "kit is on its way" copy, e.g. when notify_employee was switched on after
+  // the order was dispatched. Never touches the customer copy. Still one-shot
+  // per order: sendEmployeeCopy() skips if an employee dispatched email was
+  // already sent or delivered.
+  const employeeOnly = body.employeeOnly === true;
+  if (employeeOnly && type !== "dispatched") {
+    return new Response(JSON.stringify({ error: "employeeOnly is only supported for type 'dispatched'" }), { status: 400 });
+  }
 
   const { data: order, error: orderError } = await supabase
     .from("orders")
@@ -1637,6 +1681,46 @@ async function handleRequest(req: Request): Promise<Response> {
   });
   if (enabled === false) {
     return new Response(JSON.stringify({ skipped: true, reason: "notifications disabled for this event type" }), { status: 200 });
+  }
+
+  if (employeeOnly) {
+    if (!o.notify_employee) {
+      return new Response(JSON.stringify({ skipped: true, reason: "employee notifications are off for this order" }), { status: 200 });
+    }
+    if (!resolvedEmployee.email) {
+      return new Response(JSON.stringify({ skipped: true, reason: "no employee email on file" }), { status: 200 });
+    }
+    let estimatedDeliveryDate: string | null = null;
+    try {
+      const { data: fallbackDate } = await supabase.rpc("add_working_days", {
+        p_start: new Date().toISOString().slice(0, 10),
+        p_n: DISPATCHED_ESTIMATED_DELIVERY_WORKING_DAYS,
+      });
+      estimatedDeliveryDate = typeof fallbackDate === "string" ? fallbackDate : null;
+    } catch (err) {
+      captureError(err, { function: "send-order-email", orderId: o.id, step: "add_working_days (employee-only resend)" });
+    }
+    await sendEmployeeCopy({
+      type,
+      order: { id: o.id, service_type: o.service_type, company: o.company },
+      employeeEmail: resolvedEmployee.email,
+      employeeName: resolvedEmployee.name,
+      courier: o.outbound_courier,
+      trackingUrl: o.outbound_tracking_url,
+      notifyEmployee: o.notify_employee,
+      kitLabel: o.kit_types?.label ?? "Kit",
+      estimatedDeliveryDate,
+    });
+    const { data: latest } = await supabase
+      .from("communication_log")
+      .select("status, recipient, created_at")
+      .eq("order_id", o.id)
+      .eq("type", "dispatched")
+      .eq("audience", "employee")
+      .order("created_at", { ascending: false })
+      .limit(1)
+      .maybeSingle();
+    return new Response(JSON.stringify({ employeeOnly: true, latest }), { status: 200 });
   }
 
   // Recipient: the person who actually placed the order.
@@ -1808,7 +1892,7 @@ async function handleRequest(req: Request): Promise<Response> {
         order: { id: o.id, service_type: o.service_type, company: o.company },
         employeeEmail: resolvedEmployee.email,
         employeeName: resolvedEmployee.name,
-        courier: o.outbound_courier,
+        courier: o.return_courier ?? o.outbound_courier,
         trackingUrl: o.outbound_tracking_url,
         notifyEmployee: o.notify_employee,
       });
@@ -1839,6 +1923,7 @@ async function handleRequest(req: Request): Promise<Response> {
       employeeName: resolvedEmployee.name,
       employeeStatus,
       tier: customerTier,
+      courier: o.return_courier ?? o.outbound_courier,
     });
   } else {
     // return_in_transit: no estimated arrival date (removed 20261016).
