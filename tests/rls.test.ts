@@ -4031,6 +4031,112 @@ describe("orders_needing_checkin() — leaver_last_day gate + collection_date el
 });
 
 // ---------------------------------------------------------------------------
+// orders_needing_checkin() — failed attempts count toward the 3-day cooldown
+// (20261118: migration 20261118100000). RKL-261110-002 was re-selected hourly
+// because bounced/suppressed rows didn't count.
+// ---------------------------------------------------------------------------
+describe("orders_needing_checkin() — bounced/suppressed attempts count toward the cooldown (20261118)", () => {
+  let company: { id: string };
+  let order: { id: string };
+  const email = uniqueEmail("checkin-cooldown");
+
+  function eligible(data: unknown, orderId: string): string | undefined {
+    return (data as { order_id: string; checkin_type: string }[]).find((r) => r.order_id === orderId)?.checkin_type;
+  }
+
+  async function logAttempt(status: string, createdAt: string) {
+    const { error } = await adminClient.from("communication_log").insert({
+      company_id: company.id,
+      order_id: order.id,
+      type: "checkin_sent",
+      audience: "customer",
+      recipient: email,
+      subject: "Cooldown test",
+      status,
+      created_at: createdAt,
+    });
+    if (error) throw error;
+  }
+
+  beforeAll(async () => {
+    company = await createCompany("Checkin Cooldown Test Co");
+    const user = await createAuthUser(email);
+    await createProfile(user.id, company.id, email, "company_admin");
+    const { data: employee, error: empError } = await adminClient
+      .from("employees")
+      .insert({ company_id: company.id, full_name: "Cooldown Employee", email: "checkin-cooldown-emp@example.com", address_line1: "1 Test Street", city: "London", postcode: "E1 6AN" })
+      .select()
+      .single();
+    if (empError) throw empError;
+    const { data: addr, error: addrError } = await adminClient
+      .from("addresses")
+      .insert({ company_id: company.id, label: "HQ", address_line1: "1 Cooldown Street", city: "London", postcode: "E1 6AN" })
+      .select()
+      .single();
+    if (addrError) throw addrError;
+    const client = await clientAsUser(email);
+    const { data: orderId, error } = await client.rpc("create_order", {
+      p_kit_type_id: "laptop",
+      p_service_type: "return",
+      p_employee_id: employee!.id,
+      p_return_address_id: (addr as { id: string }).id,
+      p_return_method: "drop_off",
+    });
+    if (error) throw error;
+    order = { id: orderId as string };
+    await adminClient
+      .from("orders")
+      .update({
+        fulfilment_status: "dispatched",
+        leaver_last_day: null,
+        fulfilment_log: [{ at: "2026-08-01T09:00:00+00:00", action: "dispatched", detail: {}, actor_id: user.id }],
+      })
+      .eq("id", order.id);
+  });
+
+  afterAll(async () => {
+    await adminClient.from("communication_log").delete().eq("order_id", order.id);
+    await adminClient.from("orders").delete().eq("id", order.id);
+    await deleteAuthUserByEmail(email);
+    await adminClient.from("companies").delete().eq("id", company.id);
+  });
+
+  const hoursAgo = (n: number) => new Date(Date.now() - n * 60 * 60 * 1000).toISOString();
+
+  it("✓ with no prior attempts the order is due", async () => {
+    const { data } = await adminClient.rpc("orders_needing_checkin");
+    expect(eligible(data, order.id)).toBe("checkin_sent");
+  });
+
+  it("✗ a bounced attempt an hour ago stops the order being re-selected", async () => {
+    await logAttempt("bounced", hoursAgo(1));
+    const { data } = await adminClient.rpc("orders_needing_checkin");
+    expect(eligible(data, order.id)).toBeUndefined();
+  });
+
+  it("✗ a suppressed attempt an hour ago also stops it", async () => {
+    await adminClient.from("communication_log").delete().eq("order_id", order.id);
+    await logAttempt("suppressed", hoursAgo(1));
+    const { data } = await adminClient.rpc("orders_needing_checkin");
+    expect(eligible(data, order.id)).toBeUndefined();
+  });
+
+  it("✓ a suppressed attempt over 3 days ago lets it be retried", async () => {
+    await adminClient.from("communication_log").delete().eq("order_id", order.id);
+    await logAttempt("suppressed", hoursAgo(80));
+    const { data } = await adminClient.rpc("orders_needing_checkin");
+    expect(eligible(data, order.id)).toBe("checkin_sent");
+  });
+
+  it("✓ a transient 'failed' attempt does NOT start the cooldown (still retries)", async () => {
+    await adminClient.from("communication_log").delete().eq("order_id", order.id);
+    await logAttempt("failed", hoursAgo(1));
+    const { data } = await adminClient.rpc("orders_needing_checkin");
+    expect(eligible(data, order.id)).toBe("checkin_sent");
+  });
+});
+
+// ---------------------------------------------------------------------------
 // orders_needing_checkin() — 3-working-day start + skip once return leg starts
 // (20261014: migrations 20261014100000 and 20261014110000)
 // ---------------------------------------------------------------------------
