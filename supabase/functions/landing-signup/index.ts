@@ -20,7 +20,6 @@ import { createClient } from "jsr:@supabase/supabase-js@2";
 
 const URL_ = Deno.env.get("SUPABASE_URL")!;
 const SERVICE = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
-const ANON = Deno.env.get("SUPABASE_ANON_KEY")!;
 const ORIGINS = (Deno.env.get("LANDING_ORIGINS") ?? "https://returnkits.com,https://www.returnkits.com").split(",");
 const PORTAL = Deno.env.get("PORTAL_URL") ?? "https://portal.returnkits.com";
 const TURNSTILE = Deno.env.get("TURNSTILE_SECRET");
@@ -101,7 +100,9 @@ Deno.serve(async (req) => {
     if (error) throw error;
     if (!data.ok) return reply(data.reason === "too_many" ? 429 : 400, { ok: false, reason: data.reason });
 
-    const auth = createClient(URL_, ANON, opts);
+    // Sent with the service key: Supabase Auth has its own bot check for browsers, which would refuse
+    // this server-side request. The visitor has already passed our Turnstile check above.
+    const auth = createClient(URL_, SERVICE, opts);
     const { error: mailError } = await auth.auth.signInWithOtp({
       email: data.email,
       options: { shouldCreateUser: true, emailRedirectTo: `${PORTAL}/auth/callback?signup=${data.id}` },
