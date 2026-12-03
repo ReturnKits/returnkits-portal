@@ -15,8 +15,10 @@
 //   LANDING_ALLOW_NO_BOT_CHECK=local-test   local testing only
 //   LANDING_ORIGINS        comma-separated origins, default returnkits.com
 //   PORTAL_URL             default https://portal.returnkits.com
+//   META_CAPI_TOKEN and friends: see meta.ts. Without the token nothing goes to Meta.
 
 import { createClient } from "jsr:@supabase/supabase-js@2";
+import { sendLead } from "./meta.ts";
 
 const URL_ = Deno.env.get("SUPABASE_URL")!;
 const SERVICE = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
@@ -24,6 +26,12 @@ const ORIGINS = (Deno.env.get("LANDING_ORIGINS") ?? "https://returnkits.com,http
 const PORTAL = Deno.env.get("PORTAL_URL") ?? "https://portal.returnkits.com";
 const TURNSTILE = Deno.env.get("TURNSTILE_SECRET");
 const NO_BOT_CHECK = Deno.env.get("LANDING_ALLOW_NO_BOT_CHECK") === "local-test";
+const META = {
+  token: Deno.env.get("META_CAPI_TOKEN"),
+  dataset: Deno.env.get("META_DATASET_ID"),
+  testCode: Deno.env.get("META_TEST_EVENT_CODE"),
+  version: Deno.env.get("META_API_VERSION"),
+};
 
 const opts = { auth: { persistSession: false, autoRefreshToken: false } };
 const admin = createClient(URL_, SERVICE, opts);
@@ -111,6 +119,13 @@ Deno.serve(async (req) => {
       console.error("landing-signup email failed", mailError.status, mailError.code);
       return reply(502, { ok: false, reason: "email_failed" });
     }
+
+    // The sign-up is saved and the email is on its way. If the visit came from one of our Meta ads,
+    // tell Meta the ad led to a sign-up. It runs after the reply, so it can never slow or fail a sign-up.
+    const lead = sendLead(META, { id: data.id, fbclid: str(b.fbclid), userAgent: req.headers.get("user-agent") ?? "" });
+    const rt = (globalThis as { EdgeRuntime?: { waitUntil?: (p: Promise<unknown>) => void } }).EdgeRuntime;
+    if (rt?.waitUntil) rt.waitUntil(lead); else await lead;
+
     return reply(200, { ok: true, id: data.id, token: data.token });
   } catch (e) {
     console.error("landing-signup failed", (e as { code?: string })?.code ?? (e as Error)?.name);
